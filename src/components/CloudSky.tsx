@@ -1,348 +1,5243 @@
 /* eslint-disable */
-// Reflect Background — Originkit
+// Turquoise Cay — Originkit
 
 "use client"
 
-import * as React from "react"
-import { useEffect, useRef } from "react"
+import { addPropertyControls, ControlType } from "framer"
+import { useEffect, useRef, useState, type CSSProperties } from "react"
 
-const VERTEX_SRC = `
-attribute vec4 a_position;
-void main() { gl_Position = a_position; }
-`
+/*
+ * TurquoiseCay — a variation of FlotsamCistern dressed as sunlit tropical
+ * shallows: the same water, digits, interactions and controls; a new look,
+ * after a 736×1313 still of clear water over white sand (measured from it):
+ *   - a blue sky, rgb(61,132,194) at the top lightening to rgb(100,157,197) at
+ *     the waterline, with white cumulus and high wisps drifting across it;
+ *   - just under the surface its lit underside, rgb(107–118,185–209,189–216)
+ *     with wavering bright bands; below it, the far deep water as a dark
+ *     band, rgb(20–25,124–136,153–157); then the haze the floor fades into,
+ *     rgb(86–110,183–189,188–196);
+ *   - the sea floor from a quarter of the way down the water: white sand
+ *     (lit rgb(246,243,230), shaded blue to rgb(56–106,106–123,97–148)) in
+ *     ripples, scattered orange, red, coral and slate pebbles, caustics
+ *     netting it, a dark rock and pale coral heads at the sides, and deep
+ *     shade along the bottom;
+ *   - small orange, red and coral fish.
+ * The water itself is FlotsamCistern's (its own notes follow).
+ *
+ * FlotsamCistern was built after a screen recording of a "This page sank"
+ * 404 page (F_HEOIamDmlHfRRt.mp4): the water filling in over 1.0 s, the
+ * digits dropping 0.1 s apart at ≈1.9 S/s and floating ≈55 % submerged, the
+ * slosh period of ≈2.9 s and the pale rim on every edge are measured from it.
+ *
+ * A fall of 3.3 heights/s² is 9.81 m/s² in a 3 m tank, the scale of Matthias
+ * Müller's Ten Minute Physics #18 "FLIP fluid" (MIT), and its look (thin
+ * sheets, ring-shaped sloshes, specks of spray) is a particle fluid's, so the
+ * water is that solver: particles carry the water, a MAC grid makes it
+ * incompressible (Gauss–Seidel, `overRelaxation` 1.9, `numPressureIters` 50,
+ * drift compensation against `particleRestDensity`), particles are kept apart
+ * (`numParticleIters` 2) and velocities return to them with `flipRatio` 0.9.
+ * The names are kept from that file. Changes, each because a demo assumption
+ * did not survive becoming a component:
+ *   - the original steps a fixed 1/60 s per frame, whatever the refresh rate;
+ *     here the frame's real time is split into equal substeps of at most
+ *     1/45 s, so the water moves at the same speed on any display;
+ *   - its tank is open at the top; this one is closed, as the window is in
+ *     the clip (the water rings round all four edges when swung);
+ *   - at most two substeps a frame, so a slow device plays slow motion
+ *     instead of spiralling;
+ *   - a light damping (0.3/s, firmer once nothing has stirred the water for
+ *     3–5 s): the original rings on for a long time, the clip's waves die
+ *     down within seconds, and a still tank lets the solver sleep;
+ *   - the rest density comes from the hex packing rather than a first-step
+ *     measurement, so the particles can be thinned mid-slosh on a slow
+ *     device without resetting the water;
+ *   - the pressure loop walks a list of the fluid cells rather than the
+ *     whole grid, and runs 34 Gauss–Seidel sweeps instead of 50 (24 on a
+ *     slow device), and particles are pushed apart in 1 pass instead of 2:
+ *     side by side the sloshing is indistinguishable, at about half the
+ *     solver's time;
+ *   - resizing the frame never resets the water: it scales with the frame
+ *     (full screen keeps its level), and a change of shape stretches it, the
+ *     stretch's motion handed to it so it sloshes as a wall moves;
+ *   - its one obstacle is a ball moved by the mouse; here the digits are free
+ *     rigid bodies, coupled both ways (solid cells moving with the body for
+ *     the pressure solve, particles pushed out of the glyph with their
+ *     momentum handed back to it, buoyancy and drag from the water around).
+ *     A digit's counters are filled for the solver (in 2D a 0's hole would
+ *     be a sealed air pocket; the clip shows it full of water), and its
+ *     landing is braked hard, as the clip's digits stop within ≈0.05 S;
+ *   - the particle budget is capped so a tall or very wide frame does not
+ *     multiply the cost.
+ * Sleep is judged by displacement over a quarter second, not particle speed:
+ * still FLIP water carries a uniform ±0.12 m/s per-step flicker (gravity in,
+ * a finite pressure solve out) that moves nothing.
+ * The water is drawn by splatting the particles into a half-resolution
+ * density field and cutting it at a threshold, with the rim drawn where the
+ * cut lies. While the water is still, the water and the digits are drawn once
+ * into two cached layers, so an idle frame is two copies and the fish.
+ */
 
-const FRAGMENT_SRC = `
-precision highp float;
+// ---------------------------------------------------------------- types
 
-uniform vec2 iResolution;
-uniform float iTime;
-uniform float u_speed;
-uniform vec3 u_tint;
-uniform float u_scale;
-uniform float u_contrast;
-uniform float u_iterations;
-uniform vec2 u_pointer;
-uniform float u_pointerStrength;
-
-#define TAU 6.28318530718
-#define MAX_ITER 8
-
-void mainImage(out vec4 fragColor, in vec2 fragCoord) {
-    float time = iTime * u_speed + 23.0;
-    vec2 uv = fragCoord.xy / iResolution.xy;
-
-    vec2 p = mod(uv * TAU * u_scale, TAU) - 250.0;
-
-    vec2 pointerDelta = uv - u_pointer;
-    pointerDelta.x *= iResolution.x / max(iResolution.y, 1.0);
-    float pointerDist = length(pointerDelta);
-    p += normalize(pointerDelta + 1e-4) * u_pointerStrength * exp(-pointerDist * 4.0) * TAU;
-
-    vec2 i = vec2(p);
-    float c = 1.0;
-    float inten = 0.005;
-    float used = 0.0;
-
-    for (int n = 0; n < MAX_ITER; n++) {
-        if (float(n) >= u_iterations) break;
-        float t = time * (1.0 - (3.5 / float(n + 1)));
-        i = p + vec2(
-            cos(t - i.x) + sin(t + i.y),
-            sin(t - i.y) + cos(t + i.x)
-        );
-        // Keep denominators off zero so p/(sin/inten) can't blow past a
-        // low-precision float's max (NaN -> black on GPUs that ignore highp).
-        float sx = sin(i.x + t) / inten;
-        float sy = cos(i.y + t) / inten;
-        sx = (sx >= 0.0 ? 1.0 : -1.0) * max(abs(sx), 0.05);
-        sy = (sy >= 0.0 ? 1.0 : -1.0) * max(abs(sy), 0.05);
-        c += 1.0 / length(vec2(p.x / sx, p.y / sy));
-        used += 1.0;
-    }
-
-    c /= max(used, 1.0);
-    c = 1.17 - pow(c, 1.4);
-
-    float lum = pow(abs(c), u_contrast);
-    vec3 colour = clamp(u_tint * lum * 2.0, 0.0, 1.0);
-
-    fragColor = vec4(colour, 1.0);
+interface Life {
+    fish: number
+    crabs: number
+    kelp: number
 }
 
-void main() { mainImage(gl_FragColor, gl_FragCoord.xy); }
-`
-
-// Framer ControlType.Color emits "#rgb", "#rrggbb", "#rrggbbaa", or "rgb()/rgba()".
-function parseColor(input: string): [number, number, number] {
-    const fallback: [number, number, number] = [0, 0.35, 0.5]
-    if (!input) return fallback
-    const str = input.trim()
-    if (str[0] === "#") {
-        let hex = str.slice(1)
-        if (hex.length === 3 || hex.length === 4) {
-            hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2]
-        }
-        if (hex.length >= 6) {
-            const r = parseInt(hex.slice(0, 2), 16)
-            const g = parseInt(hex.slice(2, 4), 16)
-            const b = parseInt(hex.slice(4, 6), 16)
-            if (!isNaN(r) && !isNaN(g) && !isNaN(b))
-                return [r / 255, g / 255, b / 255]
-        }
-        return fallback
-    }
-    const m = str.match(/[\d.]+/g)
-    if (m && m.length >= 3) {
-        return [
-            Math.min(255, parseFloat(m[0])) / 255,
-            Math.min(255, parseFloat(m[1])) / 255,
-            Math.min(255, parseFloat(m[2])) / 255,
-        ]
-    }
-    return fallback
+interface Clouds {
+    show: boolean
+    amount: number
+    size: number
+    softness: number
+    color: string
+    shade: string
+    wisps: number
+    direction: number
+    speed: number
+    billow: number
 }
 
-function compileShader(
-    gl: WebGLRenderingContext,
-    type: number,
-    src: string
-): WebGLShader | null {
-    const shader = gl.createShader(type)
-    if (!shader) return null
-    gl.shaderSource(shader, src)
-    gl.compileShader(shader)
-    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-        console.error("Shader compile error:", gl.getShaderInfoLog(shader))
-        gl.deleteShader(shader)
-        return null
-    }
-    return shader
+interface Placement {
+    x: number
+    y: number
+    angle: number
+    tilt: number
 }
 
-interface ReflectBackgroundProps {
-    tint?: string
-    backgroundColor?: string
+interface Entrance {
+    animate: boolean
+    delay: number
+    stagger: number
+}
+
+interface Interaction {
+    shake: number
+    stir: boolean
+    grab: boolean
+    scroll: boolean
+}
+
+interface Advanced {
+    gravity: number
+    flipRatio: number
+    digitDensity: number
+    righting: number
+    cells: number
+    surface: number
+    rimWidth: number
+    beam: number
+    beamAngle: number
+    swell: number
+}
+
+export interface TurquoiseCayProps {
+    /** The characters that sink and float — "404" by default. */
+    digits?: string
+    /** The sky's colour at the top; it lightens toward the waterline. */
+    background?: string
+    /** Height of the still water, as a share of the frame. */
+    waterLevel?: number
+    /** The water's colour just under its surface; it darkens to the floor. */
+    waterColor?: string
+    /** How many fish, crabs and kelp plants live in the tank. */
+    life?: Partial<Life>
+    /** The sky's clouds: how many, how big, how they look and how they flow. */
+    clouds?: Partial<Clouds>
+    /** Height of the digits, against the reference's. */
+    digitSize?: number
+    /** Where the tank sits in the frame, and how it is turned and leaned. */
+    placement?: Partial<Placement>
+    /** The water filling in and the digits dropping, on load. */
+    entrance?: Partial<Entrance>
+    /** What stirs the water and what the pointer can do. */
+    interaction?: Partial<Interaction>
+    /** How fast everything moves; 5 is real time. The clouds' own Speed runs on top of it. */
     speed?: number
-    scale?: number
-    contrast?: number
-    iterations?: number
-    opacity?: number
-    blur?: number
-    animation?: boolean
-    pointerStrength?: number
-    width?: number
-    height?: number
-    style?: React.CSSProperties
+    /** Tuning constants behind the look. */
+    advanced?: Partial<Advanced>
+    style?: CSSProperties
 }
 
-export default function ReflectBackground(props: ReflectBackgroundProps) {
+// ---------------------------------------------------------------- defaults
+
+const REF_W = 1200
+const REF_H = 675
+const REF_ASPECT = REF_W / REF_H
+
+const DEFAULTS = {
+    digits: "404",
+    background: "#3D84C2",
+    waterLevel: 72,
+    waterColor: "#3CBEC8",
+    digitSize: 100,
+    speed: 5,
+}
+// (the still has neither crabs nor grass; their rows stay, set to none)
+const DEFAULT_LIFE: Life = { fish: 12, crabs: 0, kelp: 0 }
+const DEFAULT_CLOUDS: Clouds = {
+    show: true,
+    amount: 5,
+    size: 100,
+    softness: 2,
+    color: "#FFFFFF",
+    shade: "#8FA9CC",
+    wisps: 5,
+    direction: 0,
+    speed: 5,
+    billow: 5,
+}
+const DEFAULT_PLACEMENT: Placement = { x: 0, y: 0, angle: 0, tilt: 0 }
+const DEFAULT_ENTRANCE: Entrance = { animate: true, delay: 0, stagger: 0.1 }
+const DEFAULT_INTERACTION: Interaction = { shake: 5, stir: true, grab: true, scroll: false }
+const DEFAULT_ADVANCED: Advanced = {
+    gravity: 9.81,
+    flipRatio: 0.9,
+    digitDensity: 0.55,
+    righting: 24,
+    cells: 48,
+    surface: 0.32,
+    rimWidth: 2.2,
+    beam: 100,
+    beamAngle: 36,
+    swell: 100,
+}
+
+// ---------------------------------------------------------------- constants
+
+const SANS = 'Inter, "Inter Placeholder", system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif'
+
+// Physics scale: the composition (S tall) is SIM_S metres, as Ten Minute
+// Physics' simHeight, so gravity 9.81 gives the clip's 3.3 S/s² fall.
+const SIM_S = 3
+// The FLIP solver's constants, by their names in the original. Its 50
+// pressure sweeps and 2 push-apart passes are 34 and 1 here; see the header.
+const numPressureIters = 34
+const numParticleIters = 1
+const overRelaxation = 1.9
+// Substep ceiling: the original's fixed 1/60 s, stretched a little so a 50 Hz
+// display still takes one step per frame.
+const STEP_MAX = 1 / 45
+// A resize stretches the water with the frame, and its motion leans on the
+// water so it sloshes as a wall moves: toward half the stretch's speed, by this
+// share a frame, at most RESHAPE_KICK m/s.
+const RESHAPE_KICK = 1.2
+const RESHAPE_PULL = 0.25
+// At most this many substeps a frame: a device too slow for real time plays
+// the water in slow motion rather than spiralling into ever longer frames.
+const MAX_SUBSTEPS = 2
+// Damping, 1/s. The original has none and a sloshed tank rings for a long
+// time; the clip's waves die down within a few seconds. Once nothing has
+// stirred the water for QUIET_T0..QUIET_T1 s it firms up, so the tank comes
+// to rest and the solver can sleep.
+const DAMP = 0.3
+const DAMP_QUIET = 4
+const QUIET_T0 = 3
+const QUIET_T1 = 5
+// Particles, at most — tall and wide frames coarsen the grid instead.
+const P_MAX = 5000
+// Splat radius in particle spacings, and density texels per CSS px.
+const KERN = 2.3
+// share of the Water Level seeded as particles (see ensureTank)
+const SEED_K = 0.885
+// The swell: a slow travelling undulation laid over the water's surface (and
+// the digits riding it), so still water keeps the gentle movement the clip's
+// surface has. Amplitude and wavelengths in composition heights, rates rad/s.
+const SWELL_A = 0.006
+const SWELL_L1 = 0.62
+const SWELL_L2 = 0.29
+const SWELL_W1 = 1.05
+const SWELL_W2 = 1.6
+// Stirring: a solid hand that pushes the water aside, as the original's
+// obstacle, inside a softer brush that drags the water round it along
+// (radius in S, strength per step). The holes it leaves refill: see the
+// pressure solve.
+const STIR_R = 0.11
+const STIR_K = 0.3
+// the solid core of the hand, as a share of the brush radius
+const PAD_CORE = 0.55
+// A held digit's grab point reaches the cursor in this long (s)
+const HOLD_TAU = 0.03
+// The drawn water field's time constant (s); see the density pass.
+const SURF_TAU = 0.04
+const DENS_K = 0.5
+// The clouds' drift: seconds for one frame width at Speed 5 — the near cumulus,
+// the small far cumulus low in the sky, and the high wisps behind them, each
+// slower than the last, for depth.
+const CLOUD_NEAR_T = 75
+const CLOUD_LOW_T = 130
+const CLOUD_FAR_T = 190
+// Their tile: 3 composition heights wide at Size 100, so even an extra-wide
+// frame never shows the same cloud twice. It is baked once, a strip a frame
+// (a whole bake is ≈100 ms of a laptop's GPU, mid-entrance).
+const CLOUD_TILE = 3
+const TILE_W = 2048
+const TILE_H = 683
+const TILE_STRIPS = 16
+// A step of the light's march through the tile, toward the upper right.
+const CLOUD_SUN_ANGLE = 62
+const CLOUD_SUN_STEP = 0.0035
+// The billow: seconds for one fold of the slow flow through the clouds, and
+// the swelling and thinning each cloud does on its own clock (rad/s).
+const CLOUD_BILLOW_T = 16
+const CLOUD_GROW_W = 0.3
+// How the clouds come in once the tile is ready, or when Show changes (s).
+const CLOUD_FADE = 0.8
+
+// Entrance (measured).
+const FILL_TIME = 1.0
+const BEAM_T0 = 0.15
+const BEAM_T1 = 1.5
+const DROP_T0 = 0.13 // first digit let go: it crosses the top edge at ≈0.72 s
+const DROP_V = 1.9 // S/s at the top edge
+// Digits (measured), in composition heights.
+const DIGIT_H = 0.26
+const DIGIT_PITCH = 0.258
+const DIGIT_WEIGHT = 700
+const MAX_DIGITS = 12
+// the row of characters never spans more than this share of the frame's width:
+// a longer word draws smaller instead of running off the sides
+const ROW_FIT = 0.92
+// Glyph raster: font px, SDF spread in raster px.
+const GLYPH_PX = 150
+const SPREAD = 12
+// Bodies in water.
+const DRAG = 14 // 1/s, relative-velocity relaxation of a fully wet digit
+// 1/m: quadratic drag. The clip's digits slow from ≈2.4 to ≈1 S/s within
+// 50 ms of hitting the water, far more than a solid's displacement alone.
+const DRAG_Q = 30
+// m/s: the fastest a body pushes the grid. Its full plunge speed handed to the
+// pressure solve throws the whole tank about; the clip's landings raise only
+// a modest splash.
+const PUSH_MAX = 0.6
+const REST_E = 0.25 // wall bounce
+const FRICTION = 0.4
+
+// The light shaft: apex in composition units from its top left, angular σ.
+const BEAM_AX = 1.867
+const BEAM_AY = -0.775
+const BEAM_SIGMA = 7
+
+// Life (frame fractions for things rooted on the floor, S for sizes).
+const KELP_X = [0.022, 0.093, 0.845, 0.928, 0.058, 0.885, 0.968, 0.142, 0.8, 0.19, 0.72, 0.27]
+const KELP_H = [0.16, 0.13, 0.15, 0.17, 0.1, 0.11, 0.12, 0.09, 0.09, 0.08, 0.08, 0.07]
+const CRAB_X = [0.42, 0.71, 0.24, 0.87, 0.57, 0.33]
+// the still's reef fish: orange, red, coral, gold
+const FISH_COLS: V3[] = [
+    [1.0, 0.52, 0.16],
+    [0.93, 0.24, 0.3],
+    [1.0, 0.62, 0.55],
+    [1.0, 0.74, 0.2],
+    [0.98, 0.4, 0.22],
+]
+// where things stand on the floor (crabs, sea grass): its near part
+const SAND_TOP = 0.93
+const SAND_CURVE = 0.03
+// The floor's horizon: this share of the way from the rest line down
+// (in the still the floor rises out of the haze 0.42 of the way down)
+const FLOOR_HOR = 0.42
+// fish swim this band of the water's depth (shares of the depth)
+const FISH_Y0 = 0.18
+const FISH_Y1 = 0.62
+const SAND_CX = 0.47
+
+// The water is soft and its rim a 1.6 px line: 1.5 device px per CSS px
+// keeps both crisp at a little over half the pixels of 2.
+const MAX_DPR = 1.5
+const PIXEL_CAP = 2.2e6
+const QUALITY_FLOOR = 0.6
+
+// ---------------------------------------------------------------- helpers
+
+type V3 = [number, number, number]
+
+function clamp(x: number, a: number, b: number) {
+    return x < a ? a : x > b ? b : x
+}
+function num(v: unknown, d: number) {
+    const n = typeof v === "number" ? v : parseFloat(String(v))
+    return Number.isFinite(n) ? n : d
+}
+function mulberry(seed: number) {
+    let a = seed >>> 0
+    return () => {
+        a = (a + 0x6d2b79f5) >>> 0
+        let t = a
+        t = Math.imul(t ^ (t >>> 15), t | 1)
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+    }
+}
+function resolveRGB(el: HTMLElement, c: string): V3 {
+    const probe = document.createElement("span")
+    probe.style.color = c
+    probe.style.display = "none"
+    el.appendChild(probe)
+    const m = getComputedStyle(probe).color.match(/[\d.]+/g)
+    el.removeChild(probe)
+    if (!m || m.length < 3) return [52, 93, 98]
+    return [+m[0], +m[1], +m[2]]
+}
+// frame y (0 top, 1 bottom) of the sand's top at frame x
+function sandTop(xf: number) {
+    const q = (xf - SAND_CX) / 0.5
+    return SAND_TOP + SAND_CURVE * q * q
+}
+function charsOf(s: string) {
+    return Array.from(String(s ?? "")).slice(0, MAX_DIGITS)
+}
+
+// ---------------------------------------------------------------- glyphs
+
+// One character as a rigid body's shape: a signed distance raster (negative
+// inside), the sample points that carry its mass and feel the water, and its
+// place in the texture atlas.
+interface Glyph {
+    ch: string
+    empty: boolean
+    w: number
+    h: number
+    ax: number
+    sdf: Float32Array // the shape with its counters filled: collisions
+    ink: Float32Array // the letterform itself: drawing
+    pxm: number // raster px per metre
+    cx: number // ink centroid, raster px — the body's origin
+    cy: number
+    n: number
+    sx: Float32Array // body-local metres, y up
+    sy: Float32Array
+    edge: Uint8Array // 1: near the outline (wall contacts)
+    cn: number // samples in the counters (the 0's hole) and in a band round
+    // the outline, where the solver keeps no particles: water, not mass
+    csx: Float32Array
+    csy: Float32Array
+    area: number // m² per sample
+    rad: number
+    bot: number // lowest sample, local y
+    top: number
+}
+
+interface GlyphSet {
+    key: string
+    glyphs: Glyph[]
+    atlas: Uint8Array
+    aw: number
+    ah: number
+}
+
+const EDT_INF = 1e20
+function edt1d(f: Float64Array, d: Float64Array, v: Int32Array, z: Float64Array, n: number) {
+    let k = 0
+    v[0] = 0
+    z[0] = -EDT_INF
+    z[1] = EDT_INF
+    for (let q = 1; q < n; q++) {
+        let s = (f[q] + q * q - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k])
+        while (s <= z[k]) {
+            k--
+            s = (f[q] + q * q - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k])
+        }
+        k++
+        v[k] = q
+        z[k] = s
+        z[k + 1] = EDT_INF
+    }
+    k = 0
+    for (let q = 0; q < n; q++) {
+        while (z[k + 1] < q) k++
+        d[q] = (q - v[k]) * (q - v[k]) + f[v[k]]
+    }
+}
+// Felzenszwalb–Huttenlocher squared distance transform, in place.
+function edt(grid: Float64Array, w: number, h: number) {
+    const n = Math.max(w, h)
+    const f = new Float64Array(n)
+    const d = new Float64Array(n)
+    const v = new Int32Array(n)
+    const z = new Float64Array(n + 1)
+    for (let x = 0; x < w; x++) {
+        for (let y = 0; y < h; y++) f[y] = grid[y * w + x]
+        edt1d(f, d, v, z, h)
+        for (let y = 0; y < h; y++) grid[y * w + x] = d[y]
+    }
+    for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) f[x] = grid[y * w + x]
+        edt1d(f, d, v, z, w)
+        for (let x = 0; x < w; x++) grid[y * w + x] = d[x]
+    }
+}
+
+function sdfAt(g: Glyph, x: number, y: number, s: Float32Array = g.sdf) {
+    if (x < 0 || y < 0 || x > g.w - 1.001 || y > g.h - 1.001) return 1e3
+    const x0 = x | 0
+    const y0 = y | 0
+    const tx = x - x0
+    const ty = y - y0
+    const i = y0 * g.w + x0
+    return (s[i] * (1 - tx) + s[i + 1] * tx) * (1 - ty) + (s[i + g.w] * (1 - tx) + s[i + g.w + 1] * tx) * ty
+}
+
+// Signed distance (raster px, negative inside) from coverage, with the
+// subpixel edge taken from partial coverage as TinySDF does.
+function sdfFrom(alpha: Float32Array, w: number, h: number) {
+    const outer = new Float64Array(w * h)
+    const inner = new Float64Array(w * h)
+    for (let i = 0; i < w * h; i++) {
+        const a = alpha[i]
+        outer[i] = a === 1 ? 0 : a === 0 ? EDT_INF : Math.pow(Math.max(0, 0.5 - a), 2)
+        inner[i] = a === 1 ? EDT_INF : a === 0 ? 0 : Math.pow(Math.max(0, a - 0.5), 2)
+    }
+    edt(outer, w, h)
+    edt(inner, w, h)
+    const s = new Float32Array(w * h)
+    for (let i = 0; i < w * h; i++) s[i] = Math.sqrt(outer[i]) - Math.sqrt(inner[i])
+    return s
+}
+
+// Rasterise each character, build its SDF and sample points. capM: the
+// digit "0"'s ink height in metres; spacing: sample pitch in metres (the
+// particle spacing, so a body's ghost samples splat like water).
+function buildGlyphs(chars: string[], fontCss: string, capM: number, spacing: number, halo: number): GlyphSet {
+    const cv = document.createElement("canvas")
+    const ctx = cv.getContext("2d", { willReadFrequently: true })
+    const glyphs: Glyph[] = []
+    const font = `${DIGIT_WEIGHT} ${GLYPH_PX}px ${fontCss}`
+    let capPx = GLYPH_PX * 0.73
+    if (ctx) {
+        ctx.font = font
+        const m0 = ctx.measureText("0")
+        const hh = m0.actualBoundingBoxAscent + m0.actualBoundingBoxDescent
+        if (hh > 10) capPx = hh
+    }
+    const pxm = capPx / capM
+    const pad = SPREAD + 3
+    let ax = 0
+    let ah = 1
+    for (const ch of chars) {
+        const blank = !ch.trim()
+        let w = 4
+        let h = 4
+        let sdf = new Float32Array(16).fill(1e3)
+        let ink = sdf
+        if (ctx && !blank) {
+            ctx.font = font
+            const m = ctx.measureText(ch)
+            const left = Math.ceil(m.actualBoundingBoxLeft)
+            const right = Math.ceil(m.actualBoundingBoxRight)
+            const asc = Math.ceil(m.actualBoundingBoxAscent)
+            const desc = Math.ceil(m.actualBoundingBoxDescent)
+            w = Math.max(4, left + right + 2 * pad)
+            h = Math.max(4, asc + desc + 2 * pad)
+            cv.width = w
+            cv.height = h
+            ctx.clearRect(0, 0, w, h)
+            ctx.font = font
+            ctx.fillStyle = "#fff"
+            ctx.textBaseline = "alphabetic"
+            ctx.fillText(ch, pad + left, pad + asc)
+            const data = ctx.getImageData(0, 0, w, h).data
+            const alpha = new Float32Array(w * h)
+            for (let i = 0; i < w * h; i++) alpha[i] = data[i * 4 + 3] / 255
+            ink = sdfFrom(alpha, w, h)
+            // In 2D a counter is a sealed room: water could never reach a
+            // 0's hole, which the clip shows full. So the body is the shape
+            // with its counters filled (they hold water that moves with it),
+            // while its mass stays the ink's.
+            const outside = new Uint8Array(w * h)
+            const stack: number[] = []
+            for (let x = 0; x < w; x++) stack.push(x, (h - 1) * w + x)
+            for (let y = 0; y < h; y++) stack.push(y * w, y * w + w - 1)
+            while (stack.length) {
+                const i = stack.pop()!
+                if (outside[i] || alpha[i] >= 0.5) continue
+                outside[i] = 1
+                const x = i % w
+                const y = (i - x) / w
+                if (x > 0) stack.push(i - 1)
+                if (x < w - 1) stack.push(i + 1)
+                if (y > 0) stack.push(i - w)
+                if (y < h - 1) stack.push(i + w)
+            }
+            const filled = new Float32Array(w * h)
+            for (let i = 0; i < w * h; i++) filled[i] = outside[i] ? alpha[i] : 1
+            sdf = sdfFrom(filled, w, h)
+        }
+        const g: Glyph = {
+            ch,
+            empty: true,
+            w,
+            h,
+            ax,
+            sdf,
+            ink,
+            pxm,
+            cx: w / 2,
+            cy: h / 2,
+            n: 0,
+            sx: new Float32Array(0),
+            sy: new Float32Array(0),
+            edge: new Uint8Array(0),
+            cn: 0,
+            csx: new Float32Array(0),
+            csy: new Float32Array(0),
+            area: 0,
+            rad: 0,
+            bot: 0,
+            top: 0,
+        }
+        // samples on a grid at the particle pitch
+        const step = Math.max(1.5, spacing * pxm)
+        const xs: number[] = []
+        const ys: number[] = []
+        const es: number[] = []
+        const cxs: number[] = []
+        const cys: number[] = []
+        for (let y = step / 2; y < h; y += step)
+            for (let x = step / 2; x < w; x += step) {
+                const s = sdfAt(g, x, y, ink)
+                if (s < -0.3 * step) {
+                    xs.push(x)
+                    ys.push(y)
+                    es.push(s > -1.3 * step ? 1 : 0)
+                } else if (sdfAt(g, x, y) < halo * pxm) {
+                    cxs.push(x)
+                    cys.push(y)
+                }
+            }
+        if (xs.length >= 3) {
+            let mx = 0
+            let my = 0
+            for (let i = 0; i < xs.length; i++) {
+                mx += xs[i]
+                my += ys[i]
+            }
+            g.cx = mx / xs.length
+            g.cy = my / xs.length
+            g.n = xs.length
+            g.sx = new Float32Array(g.n)
+            g.sy = new Float32Array(g.n)
+            g.edge = new Uint8Array(es)
+            let rad = 0
+            let bot = 0
+            let top = 0
+            for (let i = 0; i < g.n; i++) {
+                g.sx[i] = (xs[i] - g.cx) / pxm
+                g.sy[i] = -(ys[i] - g.cy) / pxm
+                rad = Math.max(rad, Math.hypot(g.sx[i], g.sy[i]))
+                bot = Math.min(bot, g.sy[i])
+                top = Math.max(top, g.sy[i])
+            }
+            g.cn = cxs.length
+            g.csx = new Float32Array(g.cn)
+            g.csy = new Float32Array(g.cn)
+            for (let i = 0; i < g.cn; i++) {
+                g.csx[i] = (cxs[i] - g.cx) / pxm
+                g.csy[i] = -(cys[i] - g.cy) / pxm
+            }
+            g.area = (step / pxm) * (step / pxm)
+            g.rad = rad + (2 * step) / pxm
+            g.bot = bot - step / (2 * pxm)
+            g.top = top + step / (2 * pxm)
+            g.empty = false
+        }
+        glyphs.push(g)
+        ax += w
+        ah = Math.max(ah, h)
+    }
+    const aw = Math.max(1, ax)
+    const atlas = new Uint8Array(aw * ah)
+    for (const g of glyphs) {
+        if (g.empty) continue
+        for (let y = 0; y < g.h; y++)
+            for (let x = 0; x < g.w; x++) {
+                const s = g.ink[y * g.w + x]
+                atlas[y * aw + g.ax + x] = Math.round(clamp(0.5 - s / (2 * SPREAD), 0, 1) * 255)
+            }
+    }
+    return { key: "", glyphs, atlas, aw, ah }
+}
+
+// ---------------------------------------------------------------- bodies
+
+interface Body {
+    g: Glyph
+    slot: number
+    x: number
+    y: number
+    a: number
+    vx: number
+    vy: number
+    w: number
+    m: number
+    I: number
+    wet: Float32Array
+    cwet: Float32Array // the counters' water, for drawing
+    wetFrac: number
+    released: boolean
+    releaseAt: number
+    entering: boolean
+    jx: number
+    jy: number
+    jt: number
+    held: boolean
+    // the pose drawn: the solver's, lightly smoothed (its per-step flicker
+    // would otherwise shimmer the digits), lifted by the swell
+    qx: number
+    qy: number
+    qa: number
+    // a held digit's smoothed target
+    hx: number
+    hy: number
+    // where it was a moment ago, for telling drift from the solver's flicker
+    px: number
+    py: number
+    pa: number
+    drift: number
+    gx: number
+    gy: number
+    splashReady: boolean
+}
+
+function massOf(b: Body, density: number) {
+    const g = b.g
+    b.m = Math.max(1e-6, density * g.n * g.area)
+    let I = 0
+    for (let i = 0; i < g.n; i++) I += g.sx[i] * g.sx[i] + g.sy[i] * g.sy[i]
+    b.I = Math.max(1e-8, density * g.area * (I + g.n * g.area / 6))
+    if (b.wet.length !== g.n) b.wet = new Float32Array(g.n)
+    if (b.cwet.length !== g.cn) b.cwet = new Float32Array(g.cn)
+}
+
+// ---------------------------------------------------------------- the water
+
+const FLUID = 0
+const AIR = 1
+const SOLID = 2
+
+// the pointer's stirring brush (a solid paddle only if `solid`)
+interface Pad {
+    on: boolean
+    solid: boolean
+    x: number
+    y: number
+    r: number
+    vx: number
+    vy: number
+}
+
+// Ten Minute Physics' FlipFluid, closed at the top and coupled to bodies.
+class Tank {
+    nx: number
+    ny: number
+    h: number
+    inv: number
+    Wm: number
+    Hm: number
+    u: Float32Array
+    v: Float32Array
+    du: Float32Array
+    dv: Float32Array
+    pu: Float32Array
+    pv: Float32Array
+    p: Float32Array
+    s: Float32Array
+    dens: Float32Array
+    fill: Float32Array
+    type: Uint8Array
+    owner: Int8Array
+    fluidList: Int32Array
+    drift: Float32Array = new Float32Array(0)
+    nFluid = 0
+    lastSx = 1
+    lastSy = 1
+    particleRestDensity = 0
+    n: number
+    r: number
+    dx: number
+    dy: number
+    mp: number
+    pos: Float32Array
+    vel: Float32Array
+    pInv: number
+    pnx: number
+    pny: number
+    cnt: Int32Array
+    first: Int32Array
+    ids: Int32Array
+    level: number
+    energy = 0
+    impact = 0
+    stepped = false
+
+    constructor(Wm: number, Hm: number, level: number, hMin: number, pMax: number) {
+        this.Wm = Wm
+        this.Hm = Hm
+        this.level = level
+        // spacing: the finer of the requested grid and the particle budget
+        const area = Wm * Hm * level
+        const h = Math.max(hMin, Math.sqrt(area / (0.3118 * pMax)))
+        // (set again by regrid; listed here for the type checker)
+        this.nx = this.ny = 0
+        this.h = this.inv = this.r = this.dx = this.dy = this.mp = this.pInv = 0
+        this.pnx = this.pny = 0
+        this.u = this.v = this.du = this.dv = this.pu = this.pv = this.p = this.s = this.dens = this.fill = new Float32Array(0)
+        this.type = new Uint8Array(0)
+        this.owner = new Int8Array(0)
+        this.fluidList = this.cnt = this.first = this.ids = new Int32Array(0)
+        // particles, hex-packed as the original's setupScene
+        const r = 0.3 * h
+        const dx = 2 * r
+        const dy = (Math.sqrt(3) / 2) * dx
+        const numX = Math.max(1, Math.floor((Wm - 2 * r) / dx))
+        const numY = Math.max(1, Math.floor((level * Hm - r) / dy))
+        const n = numX * numY
+        this.n = n
+        this.pos = new Float32Array(2 * n)
+        this.vel = new Float32Array(2 * n)
+        let k = 0
+        for (let i = 0; i < numX; i++)
+            for (let j = 0; j < numY; j++) {
+                this.pos[k++] = h + r + dx * i + (j % 2 === 0 ? 0 : r * 0.999)
+                this.pos[k++] = h + r + dy * j
+            }
+        this.regrid(h)
+    }
+
+    // (Re)build the grid for a spacing h. The hex packing puts 1/(0.6·0.52)
+    // particles in a cell, which is the rest density the original measures
+    // on its first step; taking it from the packing lets the particles be
+    // thinned mid-slosh without a reset.
+    regrid(h: number) {
+        const nx = Math.ceil(this.Wm / h) + 2
+        const ny = Math.ceil(this.Hm / h) + 2
+        this.nx = nx
+        this.ny = ny
+        this.h = h
+        this.inv = 1 / h
+        const nc = nx * ny
+        this.u = new Float32Array(nc)
+        this.v = new Float32Array(nc)
+        this.du = new Float32Array(nc)
+        this.dv = new Float32Array(nc)
+        this.pu = new Float32Array(nc)
+        this.pv = new Float32Array(nc)
+        this.p = new Float32Array(nc)
+        this.s = new Float32Array(nc)
+        this.dens = new Float32Array(nc)
+        this.fill = new Float32Array(nc)
+        this.type = new Uint8Array(nc).fill(AIR)
+        this.owner = new Int8Array(nc)
+        this.fluidList = new Int32Array(nc)
+        this.drift = new Float32Array(nc)
+        const r = 0.3 * h
+        this.r = r
+        this.dx = 2 * r
+        this.dy = (Math.sqrt(3) / 2) * this.dx
+        this.mp = this.dx * this.dy
+        this.particleRestDensity = 1 / 0.3118
+        this.pInv = 1 / (2.2 * r)
+        this.pnx = Math.floor(nx * h * this.pInv) + 1
+        this.pny = Math.floor(ny * h * this.pInv) + 1
+        const pc = this.pnx * this.pny
+        this.cnt = new Int32Array(pc)
+        this.first = new Int32Array(pc + 1)
+        this.ids = new Int32Array(this.n)
+        this.resetSolids()
+    }
+
+    // The frame was resized. Everything is measured against the composition,
+    // so a frame that only grows or shrinks (full screen) changes nothing
+    // here. One that changes shape stretches the water with it, so its level
+    // holds, and the stretch's own motion is handed to the water as velocity
+    // (halved, capped), so it sloshes as the wall moves. That is a speed to
+    // ease toward, never one to add: the positions already follow the frame,
+    // and adding it every frame of a drag piles up into an acceleration that
+    // throws the whole tank against one wall. Returns the new h.
+    reshape(Wm: number, Hm: number, dt: number) {
+        const oh = this.h
+        const sx = Wm / this.Wm
+        const sy = Hm / this.Hm
+        const nh = oh * Math.sqrt(sx * sy)
+        const kv = dt > 0 ? 0.5 / dt : 0
+        for (let i = 0; i < this.n; i++) {
+            const x0 = this.pos[2 * i] - oh
+            const y0 = this.pos[2 * i + 1] - oh
+            const x1 = x0 * sx
+            const y1 = y0 * sy
+            this.pos[2 * i] = nh + x1
+            this.pos[2 * i + 1] = nh + y1
+            if (sx !== 1) this.vel[2 * i] += (clamp((x1 - x0) * kv, -RESHAPE_KICK, RESHAPE_KICK) - this.vel[2 * i]) * RESHAPE_PULL
+            if (sy !== 1) this.vel[2 * i + 1] += (clamp((y1 - y0) * kv, -RESHAPE_KICK, RESHAPE_KICK) - this.vel[2 * i + 1]) * RESHAPE_PULL
+        }
+        this.Wm = Wm
+        this.Hm = Hm
+        this.lastSx = sx
+        this.lastSy = sy
+        this.regrid(nh)
+        this.snapT = -1
+        return nh
+    }
+
+    // Keep `keep` of the particles, on a grid coarse enough to hold the same
+    // water. Everything is measured from the frame's corner at (h, h), so
+    // the particles shift with h; the shift is returned for the caller's
+    // own things.
+    thin(keep: number) {
+        const oldH = this.h
+        const nh = oldH / Math.sqrt(keep)
+        const shift = nh - oldH
+        let m = 0
+        let acc = 0
+        for (let i = 0; i < this.n; i++) {
+            acc += keep
+            if (acc < 1) continue
+            acc -= 1
+            this.pos[2 * m] = this.pos[2 * i] + shift
+            this.pos[2 * m + 1] = this.pos[2 * i + 1] + shift
+            this.vel[2 * m] = this.vel[2 * i]
+            this.vel[2 * m + 1] = this.vel[2 * i + 1]
+            m++
+        }
+        this.n = m
+        this.pos = this.pos.slice(0, 2 * m)
+        this.vel = this.vel.slice(0, 2 * m)
+        this.regrid(nh)
+        this.snapT = -1
+        return shift
+    }
+
+    // walls: the border cells, and any cell whose centre lies past the frame
+    resetSolids() {
+        const { nx, ny, h, s, owner, u, v } = this
+        const xr = h + this.Wm
+        const yt = h + this.Hm
+        for (let i = 0; i < nx; i++)
+            for (let j = 0; j < ny; j++) {
+                const c = i * ny + j
+                const wall = i === 0 || j === 0 || i === nx - 1 || j === ny - 1 || (i + 0.5) * h > xr || (j + 0.5) * h > yt
+                s[c] = wall ? 0 : 1
+                owner[c] = -1
+                // A wall never moves. A digit or the hand beside one writes its
+                // velocity on every face of its cell, the wall's included, and
+                // transferVelocities restores solid faces from the step before,
+                // so that velocity would stay on the wall for good: a ceiling
+                // left moving upward pumps water into itself and holds it there.
+                if (wall) {
+                    u[c] = 0
+                    v[c] = 0
+                    if (i < nx - 1) u[c + ny] = 0
+                    if (j < ny - 1) v[c + 1] = 0
+                }
+            }
+    }
+
+    addVel(dvx: number, dvy: number) {
+        const vel = this.vel
+        for (let i = 0, n = this.n; i < n; i++) {
+            vel[2 * i] += dvx
+            vel[2 * i + 1] += dvy
+        }
+    }
+
+    integrateParticles(dt: number, gx: number, gy: number, damp: number) {
+        const { pos, vel } = this
+        for (let i = 0, n = this.n; i < n; i++) {
+            vel[2 * i] = vel[2 * i] * damp + dt * gx
+            vel[2 * i + 1] = vel[2 * i + 1] * damp + dt * gy
+            pos[2 * i] += vel[2 * i] * dt
+            pos[2 * i + 1] += vel[2 * i + 1] * dt
+        }
+    }
+
+    pushParticlesApart(numIters: number) {
+        const { pos, n, pnx, pny, pInv, cnt, first, ids } = this
+        const pc = pnx * pny
+        cnt.fill(0)
+        for (let i = 0; i < n; i++) {
+            const xi = clamp(Math.floor(pos[2 * i] * pInv), 0, pnx - 1)
+            const yi = clamp(Math.floor(pos[2 * i + 1] * pInv), 0, pny - 1)
+            cnt[xi * pny + yi]++
+        }
+        let f = 0
+        for (let i = 0; i < pc; i++) {
+            f += cnt[i]
+            first[i] = f
+        }
+        first[pc] = f
+        for (let i = 0; i < n; i++) {
+            const xi = clamp(Math.floor(pos[2 * i] * pInv), 0, pnx - 1)
+            const yi = clamp(Math.floor(pos[2 * i + 1] * pInv), 0, pny - 1)
+            const c = xi * pny + yi
+            first[c]--
+            ids[first[c]] = i
+        }
+        const minDist = 2 * this.r
+        const minDist2 = minDist * minDist
+        for (let iter = 0; iter < numIters; iter++) {
+            for (let i = 0; i < n; i++) {
+                const px = pos[2 * i]
+                const py = pos[2 * i + 1]
+                const pxi = Math.floor(px * pInv)
+                const pyi = Math.floor(py * pInv)
+                const x0 = Math.max(pxi - 1, 0)
+                const y0 = Math.max(pyi - 1, 0)
+                const x1 = Math.min(pxi + 1, pnx - 1)
+                const y1 = Math.min(pyi + 1, pny - 1)
+                for (let xi = x0; xi <= x1; xi++)
+                    for (let yi = y0; yi <= y1; yi++) {
+                        const c = xi * pny + yi
+                        const fe = first[c + 1]
+                        for (let j = first[c]; j < fe; j++) {
+                            const id = ids[j]
+                            if (id === i) continue
+                            let dx = pos[2 * id] - px
+                            let dy = pos[2 * id + 1] - py
+                            const d2 = dx * dx + dy * dy
+                            if (d2 > minDist2 || d2 === 0) continue
+                            const d = Math.sqrt(d2)
+                            const s = (0.5 * (minDist - d)) / d
+                            dx *= s
+                            dy *= s
+                            pos[2 * i] -= dx
+                            pos[2 * i + 1] -= dy
+                            pos[2 * id] += dx
+                            pos[2 * id + 1] += dy
+                        }
+                    }
+            }
+        }
+    }
+
+    // walls, bodies (push out, hand the momentum back), the stirring paddle
+    handleParticleCollisions(bodies: Body[], pad: Pad) {
+        const { pos, vel, n, h, r } = this
+        const minX = h + r
+        const maxX = h + this.Wm - r
+        const minY = h + r
+        const maxY = h + this.Hm - r
+        let impact = 0
+        for (const b of bodies) {
+            b.jx = 0
+            b.jy = 0
+            b.jt = 0
+        }
+        const nb = bodies.length
+        for (let i = 0; i < n; i++) {
+            let x = pos[2 * i]
+            let y = pos[2 * i + 1]
+            let vx = vel[2 * i]
+            let vy = vel[2 * i + 1]
+            for (let k = 0; k < nb; k++) {
+                const b = bodies[k]
+                if (!b.released) continue
+                const ddx = x - b.x
+                const ddy = y - b.y
+                const R = b.g.rad + r
+                if (ddx * ddx + ddy * ddy > R * R) continue
+                const c = Math.cos(b.a)
+                const s = Math.sin(b.a)
+                const lx = c * ddx + s * ddy
+                const ly = -s * ddx + c * ddy
+                const g = b.g
+                const gx = g.cx + lx * g.pxm
+                const gy = g.cy - ly * g.pxm
+                const sd = sdfAt(g, gx, gy) / g.pxm
+                if (sd >= r) continue
+                let nlx = sdfAt(g, gx + 1, gy) - sdfAt(g, gx - 1, gy)
+                let nly = -(sdfAt(g, gx, gy + 1) - sdfAt(g, gx, gy - 1))
+                const nl = Math.hypot(nlx, nly)
+                if (nl < 1e-6) continue
+                nlx /= nl
+                nly /= nl
+                const nwx = c * nlx - s * nly
+                const nwy = s * nlx + c * nly
+                const push = r - sd
+                x += nwx * push
+                y += nwy * push
+                const rx = x - b.x
+                const ry = y - b.y
+                const bvx = b.vx - b.w * ry
+                const bvy = b.vy + b.w * rx
+                const vn = (vx - bvx) * nwx + (vy - bvy) * nwy
+                if (vn < 0) {
+                    // the particle takes the body's speed along the normal, but
+                    // a plunging body throws water no faster than PUSH_MAX
+                    const pvn = vx * nwx + vy * nwy
+                    const bvn = pvn - vn
+                    const dvn = Math.max(0, Math.min(bvn, Math.max(pvn, PUSH_MAX)) - pvn)
+                    vx += dvn * nwx
+                    vy += dvn * nwy
+                    const J = -this.mp * dvn
+                    b.jx += J * nwx
+                    b.jy += J * nwy
+                    b.jt += rx * J * nwy - ry * J * nwx
+                }
+            }
+            if (pad.on) {
+                const ddx = x - pad.x
+                const ddy = y - pad.y
+                const d2 = ddx * ddx + ddy * ddy
+                // the hand itself: water is pushed out of it
+                const R = pad.r * PAD_CORE + r
+                if (pad.solid && d2 < R * R) {
+                    const d = Math.sqrt(d2) || 1e-6
+                    x = pad.x + (ddx / d) * R
+                    y = pad.y + (ddy / d) * R
+                    vx = pad.vx
+                    vy = pad.vy
+                } else {
+                    // and around it, the water is dragged along
+                    const q = 1 - d2 / (pad.r * pad.r)
+                    if (q > 0) {
+                        const k = STIR_K * q * q
+                        vx += (pad.vx - vx) * k
+                        vy += (pad.vy - vy) * k
+                    }
+                }
+            }
+            if (x < minX) {
+                impact += Math.max(0, -vx)
+                x = minX
+                vx = 0
+            }
+            if (x > maxX) {
+                impact += Math.max(0, vx)
+                x = maxX
+                vx = 0
+            }
+            if (y < minY) {
+                y = minY
+                vy = 0
+            }
+            if (y > maxY) {
+                impact += Math.max(0, vy)
+                y = maxY
+                vy = 0
+            }
+            pos[2 * i] = x
+            pos[2 * i + 1] = y
+            vel[2 * i] = vx
+            vel[2 * i + 1] = vy
+        }
+        this.impact = impact * this.mp
+        for (const b of bodies) {
+            if (!b.released || b.held) continue
+            b.vx += b.jx / b.m
+            b.vy += b.jy / b.m
+            b.w += b.jt / b.I
+        }
+    }
+
+    // cells under a body move with it, as the original's obstacle
+    setObstacles(bodies: Body[], pad: Pad) {
+        this.resetSolids()
+        const { nx, ny, h, s, u, v, owner } = this
+        for (let k = 0; k < bodies.length; k++) {
+            const b = bodies[k]
+            if (!b.released) continue
+            const g = b.g
+            const i0 = Math.max(1, Math.floor((b.x - g.rad) / h))
+            const i1 = Math.min(nx - 2, Math.ceil((b.x + g.rad) / h))
+            const j0 = Math.max(1, Math.floor((b.y - g.rad) / h))
+            const j1 = Math.min(ny - 2, Math.ceil((b.y + g.rad) / h))
+            const c = Math.cos(b.a)
+            const sn = Math.sin(b.a)
+            for (let i = i0; i <= i1; i++)
+                for (let j = j0; j <= j1; j++) {
+                    const cell = i * ny + j
+                    if (s[cell] === 0) continue
+                    const px = (i + 0.5) * h - b.x
+                    const py = (j + 0.5) * h - b.y
+                    const lx = c * px + sn * py
+                    const ly = -sn * px + c * py
+                    if (sdfAt(g, g.cx + lx * g.pxm, g.cy - ly * g.pxm) >= 0) continue
+                    s[cell] = 0
+                    owner[cell] = k
+                    let vx = b.vx - b.w * py
+                    let vy = b.vy + b.w * px
+                    const sp = Math.hypot(vx, vy)
+                    if (sp > PUSH_MAX) {
+                        vx *= PUSH_MAX / sp
+                        vy *= PUSH_MAX / sp
+                    }
+                    u[cell] = vx
+                    u[cell + ny] = vx
+                    v[cell] = vy
+                    v[cell + 1] = vy
+                }
+        }
+        if (pad.on && pad.solid) {
+            const pr = pad.r * PAD_CORE
+            const i0 = Math.max(1, Math.floor((pad.x - pr) / h))
+            const i1 = Math.min(nx - 2, Math.ceil((pad.x + pr) / h))
+            const j0 = Math.max(1, Math.floor((pad.y - pr) / h))
+            const j1 = Math.min(ny - 2, Math.ceil((pad.y + pr) / h))
+            for (let i = i0; i <= i1; i++)
+                for (let j = j0; j <= j1; j++) {
+                    const cell = i * ny + j
+                    if (s[cell] === 0) continue
+                    const px = (i + 0.5) * h - pad.x
+                    const py = (j + 0.5) * h - pad.y
+                    if (px * px + py * py >= pr * pr) continue
+                    s[cell] = 0
+                    owner[cell] = -2
+                    u[cell] = pad.vx
+                    u[cell + ny] = pad.vx
+                    v[cell] = pad.vy
+                    v[cell + 1] = pad.vy
+                }
+        }
+    }
+
+    transferVelocities(toGrid: boolean, flipRatio: number) {
+        const { nx, ny, h, inv, u, v, du, dv, pu, pv, type, s, pos, vel, n } = this
+        const h2 = 0.5 * h
+        const nc = nx * ny
+        if (toGrid) {
+            pu.set(u)
+            pv.set(v)
+            du.fill(0)
+            dv.fill(0)
+            u.fill(0)
+            v.fill(0)
+            for (let i = 0; i < nc; i++) type[i] = s[i] === 0 ? SOLID : AIR
+            for (let i = 0; i < n; i++) {
+                const xi = clamp(Math.floor(pos[2 * i] * inv), 0, nx - 1)
+                const yi = clamp(Math.floor(pos[2 * i + 1] * inv), 0, ny - 1)
+                const c = xi * ny + yi
+                if (type[c] === AIR) type[c] = FLUID
+            }
+        }
+        for (let comp = 0; comp < 2; comp++) {
+            const ox = comp === 0 ? 0 : h2
+            const oy = comp === 0 ? h2 : 0
+            const f = comp === 0 ? u : v
+            const prevF = comp === 0 ? pu : pv
+            const d = comp === 0 ? du : dv
+            const offset = comp === 0 ? ny : 1
+            for (let i = 0; i < n; i++) {
+                const x = clamp(pos[2 * i], h, (nx - 1) * h)
+                const y = clamp(pos[2 * i + 1], h, (ny - 1) * h)
+                const x0 = Math.min(Math.floor((x - ox) * inv), nx - 2)
+                const tx = (x - ox - x0 * h) * inv
+                const x1 = Math.min(x0 + 1, nx - 2)
+                const y0 = Math.min(Math.floor((y - oy) * inv), ny - 2)
+                const ty = (y - oy - y0 * h) * inv
+                const y1 = Math.min(y0 + 1, ny - 2)
+                const sx = 1 - tx
+                const sy = 1 - ty
+                const d0 = sx * sy
+                const d1 = tx * sy
+                const d2 = tx * ty
+                const d3 = sx * ty
+                const nr0 = x0 * ny + y0
+                const nr1 = x1 * ny + y0
+                const nr2 = x1 * ny + y1
+                const nr3 = x0 * ny + y1
+                if (toGrid) {
+                    const pvv = vel[2 * i + comp]
+                    f[nr0] += pvv * d0
+                    d[nr0] += d0
+                    f[nr1] += pvv * d1
+                    d[nr1] += d1
+                    f[nr2] += pvv * d2
+                    d[nr2] += d2
+                    f[nr3] += pvv * d3
+                    d[nr3] += d3
+                } else {
+                    const valid0 = type[nr0] !== AIR || type[nr0 - offset] !== AIR ? 1 : 0
+                    const valid1 = type[nr1] !== AIR || type[nr1 - offset] !== AIR ? 1 : 0
+                    const valid2 = type[nr2] !== AIR || type[nr2 - offset] !== AIR ? 1 : 0
+                    const valid3 = type[nr3] !== AIR || type[nr3 - offset] !== AIR ? 1 : 0
+                    const vv = vel[2 * i + comp]
+                    const dd = valid0 * d0 + valid1 * d1 + valid2 * d2 + valid3 * d3
+                    if (dd > 0) {
+                        const picV = (valid0 * d0 * f[nr0] + valid1 * d1 * f[nr1] + valid2 * d2 * f[nr2] + valid3 * d3 * f[nr3]) / dd
+                        const corr =
+                            (valid0 * d0 * (f[nr0] - prevF[nr0]) +
+                                valid1 * d1 * (f[nr1] - prevF[nr1]) +
+                                valid2 * d2 * (f[nr2] - prevF[nr2]) +
+                                valid3 * d3 * (f[nr3] - prevF[nr3])) /
+                            dd
+                        const flipV = vv + corr
+                        vel[2 * i + comp] = (1 - flipRatio) * picV + flipRatio * flipV
+                    }
+                }
+            }
+            if (toGrid) {
+                for (let i = 0; i < nc; i++) if (d[i] > 0) f[i] /= d[i]
+            }
+        }
+        if (toGrid) {
+            // restore solid cells
+            for (let i = 0; i < nx; i++)
+                for (let j = 0; j < ny; j++) {
+                    const c = i * ny + j
+                    const solid = type[c] === SOLID
+                    if (solid || (i > 0 && type[c - ny] === SOLID)) u[c] = pu[c]
+                    if (solid || (j > 0 && type[c - 1] === SOLID)) v[c] = pv[c]
+                }
+        }
+    }
+
+    updateParticleDensity() {
+        const { nx, ny, h, inv, dens, pos, n, type, fill } = this
+        const h2 = 0.5 * h
+        dens.fill(0)
+        for (let i = 0; i < n; i++) {
+            const x = clamp(pos[2 * i], h, (nx - 1) * h)
+            const y = clamp(pos[2 * i + 1], h, (ny - 1) * h)
+            const x0 = Math.floor((x - h2) * inv)
+            const tx = (x - h2 - x0 * h) * inv
+            const x1 = Math.min(x0 + 1, nx - 2)
+            const y0 = Math.floor((y - h2) * inv)
+            const ty = (y - h2 - y0 * h) * inv
+            const y1 = Math.min(y0 + 1, ny - 2)
+            const sx = 1 - tx
+            const sy = 1 - ty
+            dens[x0 * ny + y0] += sx * sy
+            dens[x1 * ny + y0] += tx * sy
+            dens[x1 * ny + y1] += tx * ty
+            dens[x0 * ny + y1] += sx * ty
+        }
+        const nc = nx * ny
+        if (this.particleRestDensity === 0 && this.n > 0) {
+            let sum = 0
+            let num = 0
+            for (let i = 0; i < nc; i++)
+                if (type[i] === FLUID) {
+                    sum += dens[i]
+                    num++
+                }
+            if (num > 0) this.particleRestDensity = sum / num
+        }
+        this.stepped = true
+        const ir = this.particleRestDensity > 0 ? 1 / this.particleRestDensity : 0
+        let nf = 0
+        const list = this.fluidList
+        for (let i = 0; i < nc; i++) {
+            fill[i] = Math.min(1, dens[i] * ir)
+            if (type[i] === FLUID) list[nf++] = i
+        }
+        this.nFluid = nf
+    }
+
+    // The original corrects only crowded cells (density above rest). A cell
+    // left thin — a digit dragged along the floor sweeps particles out of
+    // the bottom rows — still counts as full water to the grid, so nothing
+    // ever refills it: it stays a sparse patch that draws as a gap. Inside
+    // the water (no air beside it) a thin cell here draws water back in, at
+    // half the strength; at the surface, where cells are naturally part
+    // full, the original rule stands.
+    solveIncompressibility(iters: number, dt: number, over: number) {
+        const { ny, u, v, s, p, dens, fluidList, nFluid, type } = this
+        p.fill(0)
+        this.pu.set(u)
+        this.pv.set(v)
+        const cp = this.h / dt
+        const rest = this.particleRestDensity
+        const drift = this.drift
+        for (let k = 0; k < nFluid; k++) {
+            const c = fluidList[k]
+            let comp = dens[c] - rest
+            if (comp < 0) {
+                // only cells truly thinned (a quarter under rest), so the
+                // ordinary jostle of still water is left alone
+                const inner = type[c - ny] !== AIR && type[c + ny] !== AIR && type[c - 1] !== AIR && type[c + 1] !== AIR
+                comp = inner ? 0.5 * Math.min(0, comp + 0.25 * rest) : 0
+            }
+            drift[k] = rest > 0 ? comp : 0
+        }
+        for (let iter = 0; iter < iters; iter++) {
+            for (let k = 0; k < nFluid; k++) {
+                const c = fluidList[k]
+                const sx0 = s[c - ny]
+                const sx1 = s[c + ny]
+                const sy0 = s[c - 1]
+                const sy1 = s[c + 1]
+                const st = sx0 + sx1 + sy0 + sy1
+                if (st === 0) continue
+                const div = u[c + ny] - u[c] + v[c + 1] - v[c] - drift[k]
+                let pp = (-div / st) * over
+                // A solid above can push on the water under it but never hold
+                // it up: without this limit the solve keeps a sheet on the
+                // ceiling by suction (or the thin-cell refill above draws it
+                // back up), and it hangs for seconds until it happens to break.
+                if (sy1 === 0 && p[c] + cp * pp < 0) pp = -p[c] / cp
+                p[c] += cp * pp
+                u[c] -= sx0 * pp
+                u[c + ny] += sx1 * pp
+                v[c] -= sy0 * pp
+                v[c + 1] += sy1 * pp
+            }
+        }
+    }
+
+    // Water round a point, seen past any body: tent-weighted fill and flow of
+    // the cells within three of it that are not under a body or a wall.
+    // out[0] is -1 when every one of them is (deep in a thick stroke).
+    probe(x: number, y: number, out: Float64Array) {
+        const { nx, ny, inv, owner, s, fill, u, v, type } = this
+        const ci = Math.floor(x * inv)
+        const cj = Math.floor(y * inv)
+        let sw = 0
+        let sf = 0
+        let vw = 0
+        let su = 0
+        let sv = 0
+        for (let di = -3; di <= 3; di++) {
+            const i = ci + di
+            if (i < 1 || i > nx - 2) continue
+            for (let dj = -3; dj <= 3; dj++) {
+                const j = cj + dj
+                if (j < 1 || j > ny - 2) continue
+                const c = i * ny + j
+                if (s[c] === 0) continue
+                if (owner[c] !== -1) continue
+                const wgt = (4 - Math.abs(di)) * (4 - Math.abs(dj))
+                sw += wgt
+                // a cell with water in it is wet; one at the surface or half
+                // under a body holds fewer particles than its share
+                sf += wgt * (type[c] === FLUID ? 1 : Math.min(1, fill[c] * 1.7))
+                if (type[c] === FLUID) {
+                    vw += wgt
+                    su += wgt * 0.5 * (u[c] + u[c + ny])
+                    sv += wgt * 0.5 * (v[c] + v[c + 1])
+                }
+            }
+        }
+        out[0] = sw > 0 ? sf / sw : -1
+        out[1] = vw > 0 ? su / vw : 0
+        out[2] = vw > 0 ? sv / vw : 0
+    }
+
+    // flow at a point (MAC bilinear), for things carried by the water
+    flowAt(x: number, y: number, out: Float64Array) {
+        const { nx, ny, h, inv, u, v } = this
+        const xc = clamp(x, h, (nx - 1) * h)
+        const yc = clamp(y, h, (ny - 1) * h)
+        for (let comp = 0; comp < 2; comp++) {
+            const ox = comp === 0 ? 0 : 0.5 * h
+            const oy = comp === 0 ? 0.5 * h : 0
+            const f = comp === 0 ? u : v
+            const x0 = Math.min(Math.floor((xc - ox) * inv), nx - 2)
+            const tx = (xc - ox - x0 * h) * inv
+            const y0 = Math.min(Math.floor((yc - oy) * inv), ny - 2)
+            const ty = (yc - oy - y0 * h) * inv
+            const a = x0 * ny + y0
+            out[comp] = (f[a] * (1 - tx) + f[a + ny] * tx) * (1 - ty) + (f[a + 1] * (1 - tx) + f[a + ny + 1] * tx) * ty
+        }
+        const i = clamp(Math.floor(xc * inv), 0, nx - 1)
+        const j = clamp(Math.floor(yc * inv), 0, ny - 1)
+        out[2] = this.fill[i * ny + j]
+    }
+
+    measure() {
+        const { vel, n } = this
+        let e = 0
+        for (let i = 0; i < n; i++) e += vel[2 * i] * vel[2 * i] + vel[2 * i + 1] * vel[2 * i + 1]
+        this.energy = n > 0 ? Math.sqrt(e / n) : 0
+    }
+
+    // How fast the water really moves. The particle speeds never settle: each
+    // step gravity adds ≈g·dt and a pressure solve of finite iterations takes
+    // most of it back, so still water carries a uniform ±0.12 m/s flicker
+    // that moves nothing. Displacement over a quarter second does not.
+    snap = new Float32Array(0)
+    snapT = -1
+    motion = 1
+    track(t: number) {
+        const { pos, n } = this
+        const m = Math.ceil(n / 7)
+        if (this.snap.length !== 2 * m) {
+            this.snap = new Float32Array(2 * m)
+            this.snapT = -1
+        }
+        if (this.snapT < 0) {
+            for (let k = 0; k < m; k++) {
+                this.snap[2 * k] = pos[14 * k]
+                this.snap[2 * k + 1] = pos[14 * k + 1]
+            }
+            this.snapT = t
+            return
+        }
+        const el = t - this.snapT
+        if (el < 0.25) return
+        let d = 0
+        for (let k = 0; k < m; k++) {
+            const dx = pos[14 * k] - this.snap[2 * k]
+            const dy = pos[14 * k + 1] - this.snap[2 * k + 1]
+            d += dx * dx + dy * dy
+            this.snap[2 * k] = pos[14 * k]
+            this.snap[2 * k + 1] = pos[14 * k + 1]
+        }
+        this.motion = Math.sqrt(d / m) / el
+        this.snapT = t
+    }
+}
+
+// ---------------------------------------------------------------- shaders
+
+// The open water's colour at a frame height (0 top), floor aside: the lit
+// underside of the surface, the far deep water as a dark band, then the haze
+// the floor fades into (measured, see the header).
+const WATER_GLSL = /* glsl */ `
+uniform vec3 uTop;
+uniform float uLevel;
+vec3 waterAt(float yd) {
+    float t = clamp((yd - uLevel) / max(1.0 - uLevel, 0.05), 0.0, 1.0);
+    vec3 under = mix(uTop, vec3(1.0), 0.3);
+    vec3 deep = uTop * vec3(0.36, 0.66, 0.78);
+    vec3 haze = mix(uTop, vec3(1.0), 0.18);
+    vec3 c = mix(under, deep, smoothstep(0.1, 0.34, t));
+    return mix(c, haze, smoothstep(0.33, 0.56, t));
+}
+`
+
+const NOISE_GLSL = /* glsl */ `
+float h21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(h21(i), h21(i + vec2(1.0, 0.0)), u.x), mix(h21(i + vec2(0.0, 1.0)), h21(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+float fbm(vec2 p) {
+    float a = 0.5;
+    float s = 0.0;
+    for (int i = 0; i < 5; i++) {
+        s += a * vnoise(p);
+        p = p * 2.03 + vec2(1.7, 9.2);
+        a *= 0.5;
+    }
+    return s;
+}
+`
+
+// The scene behind the water, baked once per size and colour: the open
+// water's gradient, and the sea floor in perspective — white sand in
+// ripples, pebbles, blue shade, a dark rock and pale coral at the sides —
+// fading into the haze at its horizon.
+const BACK_FS = /* glsl */ `#version 300 es
+precision highp float;
+uniform vec2 uRes;
+uniform float uS;   // composition height, device px
+uniform float uHor; // frame y of the floor's horizon
+${WATER_GLSL}
+${NOISE_GLSL}
+out vec4 o;
+float rock(vec2 fc, vec2 c, vec2 rad, float seed) {
+    vec2 r = (fc - c) / uS;
+    vec2 e = r / rad;
+    return (length(e) - 1.0) * min(rad.x, rad.y) + 0.035 * (fbm(r * 9.0 + seed) - 0.5);
+}
+void main() {
+    vec2 fc = gl_FragCoord.xy;
+    float yd = 1.0 - fc.y / uRes.y;
+    float xf = fc.x / uRes.x;
+    vec2 q = vec2(fc.x - 0.5 * uRes.x, uRes.y - fc.y) / uS;
+    vec3 col = waterAt(yd);
+    // the open water is never flat: faint mottling
+    col *= 0.965 + 0.07 * fbm(q * vec2(2.2, 7.0));
+    if (yd > uHor) {
+        float s = (yd - uHor) / (1.0 - uHor);
+        float Z = 1.0 / (s + 0.06);
+        vec2 g = vec2(q.x * Z * 1.15, Z);
+        // sand, warm white, with a little grain
+        float n = fbm(g * vec2(1.6, 2.2));
+        vec3 sand = mix(vec3(0.84, 0.86, 0.85), vec3(1.0, 0.97, 0.89), n);
+        // ripples across the floor, wandering; faded where they'd alias
+        float ph = g.y * 9.0 + g.x * 1.3 + 1.7 * sin(g.x * 0.9 + g.y * 1.3) + 4.0 * fbm(g * 1.1);
+        float rk = 1.0 - smoothstep(0.5, 1.8, fwidth(ph));
+        float rp = sin(ph);
+        sand *= 1.0 + 0.1 * rp * rk;
+        sand = mix(sand, sand * vec3(0.62, 0.76, 0.88), 0.24 * rk * smoothstep(0.2, 1.0, -rp));
+        // pebbles and shells, thicker on the left as the still's
+        vec2 cs = g * 6.4;
+        vec2 ci = floor(cs);
+        vec2 cf = fract(cs);
+        float hr = h21(ci);
+        // how likely a stone is, judged at the cell's centre so a stone is
+        // kept or dropped whole
+        vec2 gc = (ci + 0.5) / 6.4;
+        float sc = 1.0 / gc.y - 0.06;
+        float xc = 0.5 + gc.x / (gc.y * 1.15) * uS / uRes.x;
+        float want = 0.13 + 0.68 * smoothstep(0.5, 0.04, xc) * smoothstep(0.05, 0.4, sc) * smoothstep(1.0, 0.65, sc) + 0.18 * smoothstep(0.62, 0.95, xc) * smoothstep(0.1, 0.4, sc);
+        float vis = 1.0 - smoothstep(0.08, 0.3, fwidth(cs.x) + fwidth(cs.y));
+        if (hr < want && vis > 0.0) {
+            // kept well inside its cell, shadow included, so no cell edge
+            // ever cuts one
+            vec2 c0 = 0.36 + 0.28 * vec2(h21(ci + 7.1), h21(ci + 3.3));
+            float r = 0.07 + 0.11 * h21(ci + 5.7) * h21(ci + 2.9) + 0.03;
+            float el = 0.6 + 0.35 * h21(ci + 1.3);
+            vec2 dp = (cf - c0) / vec2(r, r * el);
+            float dd = length(dp) - 1.0;
+            float aa = fwidth(dd) * 1.2 + 1e-3;
+            float cov = 1.0 - smoothstep(-aa, aa, dd);
+            float shd = 1.0 - smoothstep(-0.3, 0.6, length((cf - c0 - vec2(0.03, -0.035)) / vec2(r * 1.15, r * el * 1.1)) - 1.0);
+            float k = h21(ci + 9.9);
+            vec3 pc = k < 0.26 ? vec3(0.95, 0.42, 0.12) : k < 0.44 ? vec3(0.86, 0.18, 0.16) : k < 0.58 ? vec3(0.98, 0.5, 0.52) : k < 0.74 ? vec3(0.97, 0.66, 0.36) : k < 0.86 ? vec3(0.4, 0.5, 0.62) : vec3(0.97, 0.95, 0.9);
+            // a rounded stone: lit from above, darker at its foot, a glint
+            float dome = sqrt(max(0.0, 1.0 - dot(dp, dp)));
+            pc *= 0.62 + 0.3 * dome + 0.28 * smoothstep(-0.8, 0.8, dp.y);
+            pc = mix(pc, vec3(1.0), 0.22 * (1.0 - smoothstep(0.0, 0.3, length(dp - vec2(-0.3, 0.4)))));
+            pc = mix(pc, sand, 0.26);
+            sand = mix(sand, sand * vec3(0.55, 0.68, 0.82), 0.55 * shd * vis);
+            sand = mix(sand, pc, cov * vis);
+        }
+        // the light the surface lets through, in soft patches, and the deep
+        // shade along the bottom
+        // shade cast through the water: broad soft patches, sharper-edged
+        // dapples inside them, and the deep shade along the bottom
+        float big = fbm(g * vec2(0.42, 0.7) + 11.0);
+        float dap = fbm(g * vec2(1.4, 2.0) + 4.0);
+        float sh = smoothstep(0.48, 0.62, big) * (0.45 + 0.35 * smoothstep(0.45, 0.6, dap)) + smoothstep(0.84, 1.0, yd) * 0.62;
+        sand = mix(sand, sand * vec3(0.4, 0.58, 0.78), clamp(sh, 0.0, 0.82));
+        float fog = exp(-s * 4.2);
+        col = mix(sand, mix(waterAt(yd), vec3(0.85, 0.95, 0.95), 0.1), clamp(fog * 0.95 + 0.04, 0.0, 1.0));
+    }
+    // a dark rock with coral on the left, pale coral heads on the right
+    float hy = (1.0 - uHor) * uRes.y;
+    float rl = min(rock(fc, vec2(0.02 * uRes.x, hy - 0.05 * uS), vec2(0.15, 0.075), 1.0), rock(fc, vec2(0.11 * uRes.x, hy - 0.08 * uS), vec2(0.065, 0.038), 4.0));
+    float rr = min(rock(fc, vec2(0.95 * uRes.x, hy - 0.03 * uS), vec2(0.13, 0.08), 7.0), rock(fc, vec2(0.86 * uRes.x, hy - 0.05 * uS), vec2(0.06, 0.04), 9.0));
+    float aaR = fwidth(rl) + 1e-4;
+    float cl = 1.0 - smoothstep(-aaR, aaR, rl);
+    float aaS = fwidth(rr) + 1e-4;
+    float cr = 1.0 - smoothstep(-aaS, aaS, rr);
+    if (cl > 0.0 || cr > 0.0) {
+        float n = fbm(q * 14.0);
+        float top = smoothstep(0.0, -0.03, fc.y / uS - (hy / uS - 0.02));
+        // light from above: the SDF's slope picks out the upper faces
+        vec2 gl = vec2(dFdx(rl), dFdy(rl));
+        float litL = clamp(0.5 + 0.5 * dot(normalize(gl + 1e-6), vec2(0.25, 0.97)), 0.0, 1.0);
+        vec2 gr = vec2(dFdx(rr), dFdy(rr));
+        float litR = clamp(0.5 + 0.5 * dot(normalize(gr + 1e-6), vec2(-0.2, 0.98)), 0.0, 1.0);
+        float n2 = fbm(q * 34.0);
+        vec3 dark = mix(vec3(0.05, 0.16, 0.18), vec3(0.24, 0.4, 0.34), n * 0.7 + n2 * 0.3);
+        dark *= 0.7 + 0.6 * litL * smoothstep(0.0, -0.04, rl) + 0.25 * litL;
+        // coral flecks on the rock, orange and red
+        float fl = smoothstep(0.6, 0.68, fbm(q * 70.0 + 3.0)) * smoothstep(-0.005, -0.03, rl) * smoothstep(0.35, 0.6, fbm(q * 9.0));
+        dark = mix(dark, mix(vec3(0.95, 0.45, 0.16), vec3(0.85, 0.2, 0.2), vnoise(q * 20.0)), fl * 0.85);
+        vec3 pale = mix(vec3(0.46, 0.7, 0.72), vec3(0.85, 0.96, 0.94), n * 0.6 + n2 * 0.4);
+        pale *= 0.75 + 0.45 * litR;
+        vec3 haze = mix(waterAt(uHor), vec3(0.85, 0.95, 0.95), 0.1);
+        col = mix(col, mix(dark, haze, 0.32), cl);
+        col = mix(col, mix(pale, haze, 0.25), cr);
+        col *= 1.0 + 0.0 * top;
+    }
+    o = vec4(col, 1.0);
+}
+`
+
+// The density, read so the walls don't show. Particles stop at the frame's
+// edges, so the field fades over the last kernel radius as if the water ended
+// there, and a rim would run down every wall. Within that band the tap one
+// radius further in stands for the water past the wall.
+const DENS_GLSL = /* glsl */ `
+uniform sampler2D uDens;
+uniform float uDK;
+uniform vec2 uEdge; // kernel radius, as a share of the frame
+uniform vec2 uDUV;  // the field's share of its texture (sized in steps)
+uniform vec4 uSwell; // amplitude (frame heights), two wavenumbers (per frame width), time
+float swell(float x) {
+    return uSwell.x * (sin(x * uSwell.y - uSwell.w * ${SWELL_W1.toFixed(3)}) + 0.45 * sin(x * uSwell.z + uSwell.w * ${SWELL_W2.toFixed(3)} + 1.3));
+}
+float dens(vec2 uv) {
+    uv.y -= swell(uv.x);
+    float d = texture(uDens, uv * uDUV).r;
+    vec2 c = clamp(uv, uEdge, 1.0 - uEdge);
+    if (c.x != uv.x || c.y != uv.y) d = max(d, texture(uDens, c * uDUV).r);
+    return d * uDK;
+}
+`
+
+const TRI_VS = /* glsl */ `#version 300 es
+precision highp float;
+void main() {
+    vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+    gl_Position = vec4(p, 0.0, 1.0);
+}
+`
+
+// The density, blurred along one axis (σ 1.5 texels).
+const BLUR_FS = /* glsl */ `#version 300 es
+precision highp float;
+uniform sampler2D uSrc;
+uniform ivec2 uDir;
+uniform ivec2 uMax;
+out vec4 o;
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    float s = texelFetch(uSrc, p, 0).r * 0.2709;
+    s += 0.2168 * (texelFetch(uSrc, clamp(p + uDir, ivec2(0), uMax), 0).r + texelFetch(uSrc, clamp(p - uDir, ivec2(0), uMax), 0).r);
+    s += 0.1113 * (texelFetch(uSrc, clamp(p + uDir * 2, ivec2(0), uMax), 0).r + texelFetch(uSrc, clamp(p - uDir * 2, ivec2(0), uMax), 0).r);
+    s += 0.0367 * (texelFetch(uSrc, clamp(p + uDir * 3, ivec2(0), uMax), 0).r + texelFetch(uSrc, clamp(p - uDir * 3, ivec2(0), uMax), 0).r);
+    o = vec4(s, 0.0, 0.0, 0.0);
+}
+`
+
+// A cached layer, copied pixel for pixel.
+const BLIT_FS = /* glsl */ `#version 300 es
+precision mediump float;
+uniform sampler2D uTex;
+out vec4 o;
+void main() {
+    o = texelFetch(uTex, ivec2(gl_FragCoord.xy), 0);
+}
+`
+
+// Particles → density. aP: x, y in metres; z: weight (negative marks spray).
+const SPLAT_VS = /* glsl */ `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aP;
+uniform vec4 uMap;   // x0, y0, 2/Wm, 2/Hm
+uniform float uRise; // metres the water sits below its place (entrance)
+uniform float uPt;   // point size, texels
+out float vW;
+void main() {
+    vW = abs(aP.z);
+    gl_Position = vec4((aP.x - uMap.x) * uMap.z - 1.0, (aP.y - uMap.y - uRise) * uMap.w - 1.0, 0.0, 1.0);
+    gl_PointSize = uPt;
+}
+`
+const SPLAT_FS = /* glsl */ `#version 300 es
+precision highp float;
+in float vW;
+uniform float uK;
+out vec4 o;
+void main() {
+    vec2 c = gl_PointCoord * 2.0 - 1.0;
+    float r2 = dot(c, c);
+    if (r2 >= 1.0) discard;
+    float k = 1.0 - r2;
+    o = vec4(k * k * k * vW * uK, 0.0, 0.0, 0.0);
+}
+`
+
+// The water, onto the canvas: the baked scene behind it, the caustics on the
+// floor, the wavering lit underside of the surface, the sun's rays, and water
+// thrown above the rest line seen against the sky. The floor shows where the
+// water has left it, sunlit and dry.
+const WATER_FS = /* glsl */ `#version 300 es
+precision highp float;
+${DENS_GLSL}
+uniform vec2 uRes;
+uniform float uTh;
+uniform float uAlpha;
+uniform vec4 uBeam;   // apex (device px, y down), cos, sin of the lean
+uniform vec4 uBeamK;  // strength, sigma (rad), time, shaft scale
+uniform sampler2D uBack;
+uniform float uHor;
+uniform float uS;
+${WATER_GLSL}
+${NOISE_GLSL}
+out vec4 o;
+void main() {
+    vec2 uv = gl_FragCoord.xy / uRes;
+    float yd = 1.0 - uv.y;
+    float d = dens(uv);
+    float aa = max(fwidth(d), 1e-4);
+    float wet = smoothstep(uTh - aa, uTh + aa, d);
+    float floorA = smoothstep(uHor, uHor + 0.004, yd);
+    if (wet <= 0.0 && floorA <= 0.0) {
+        o = vec4(0.0);
+        return;
+    }
+    vec3 bd = texture(uBack, uv).rgb;
+    vec3 col = bd;
+    float t = uBeamK.z;
+    // caustics: the surface's light, netting the floor
+    if (yd > uHor) {
+        float s = (yd - uHor) / (1.0 - uHor);
+        float Z = 1.0 / (s + 0.06);
+        vec2 cq = vec2((gl_FragCoord.x - 0.5 * uRes.x) / uS * Z * 1.15, Z) * 4.6;
+        float cs = 0.0;
+        for (int i = 0; i < 3; i++) {
+            cq += vec2(sin(cq.y * 1.7 + t * 0.6 + float(i)), cos(cq.x * 1.5 - t * 0.5 + float(i) * 1.7)) * 0.45;
+            cs += abs(sin(cq.x + cq.y));
+        }
+        cs = pow(1.0 - cs / 3.0, 7.0);
+        float fade = (1.0 - exp(-s * 5.0)) * (1.0 - 0.55 * smoothstep(0.86, 1.0, yd));
+        col += vec3(1.0, 0.97, 0.88) * cs * 1.1 * fade * wet;
+    }
+    // the underside of the surface: bright bands wavering just under it
+    float tt = (yd - uLevel) / max(1.0 - uLevel, 0.05);
+    if (tt > -0.05 && tt < 0.24) {
+        float m = (1.0 - smoothstep(0.0, 0.24, tt)) * smoothstep(-0.05, 0.0, tt);
+        float yy = (yd - uLevel) * uRes.y / uS;
+        float xs = uv.x * uRes.x / uS;
+        float w = sin(yy * 140.0 + 5.0 * sin(xs * 2.3 + t * 0.7) + t * 1.3);
+        float w2 = sin(yy * 90.0 - 4.0 * sin(xs * 3.7 - t * 0.5) - t * 0.9);
+        col += vec3(0.9, 1.0, 1.0) * (pow(max(w, 0.0), 8.0) * 0.32 + pow(max(w2, 0.0), 10.0) * 0.22) * m;
+        col = mix(col, col * vec3(0.84, 0.95, 0.97), 0.22 * m * smoothstep(0.3, 1.0, -w));
+    }
+    // the upper water: the surface's pattern refracted down through it, thin
+    // bright wavering lines that thin out with depth
+    if (tt > 0.0 && tt < 0.5) {
+        float m = smoothstep(0.0, 0.03, tt) * (1.0 - smoothstep(0.12, 0.5, tt));
+        float yy = (yd - uLevel) * uRes.y / uS;
+        float xs = uv.x * uRes.x / uS;
+        // warped by drifting noise so no line runs true for long
+        float wn = vnoise(vec2(xs * 3.0 + t * 0.15, yy * 9.0 - t * 0.1));
+        float wn2 = vnoise(vec2(xs * 7.0 - t * 0.2, yy * 15.0 + t * 0.12));
+        float wa = yy * 34.0 + 2.6 * sin(xs * 4.1 + yy * 3.0 + t * 0.8) + 5.0 * wn;
+        float wb = yy * 57.0 - 2.1 * sin(xs * 5.7 - yy * 2.0 - t * 0.6) + 6.0 * wn2;
+        float la = pow(1.0 - abs(sin(wa)), 16.0) * smoothstep(0.35, 0.7, vnoise(vec2(xs * 5.0, yy * 4.0) + t * 0.05));
+        float lb = pow(1.0 - abs(sin(wb)), 20.0) * smoothstep(0.4, 0.75, vnoise(vec2(xs * 8.0 + 3.0, yy * 6.0) - t * 0.07));
+        col += vec3(0.85, 1.0, 1.0) * (la * 0.55 + lb * 0.42) * m;
+        col *= 1.0 - 0.06 * m * smoothstep(0.4, 1.0, sin(wa * 0.5 + 1.0));
+    }
+    // the sun's rays through the water
+    vec2 p = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y) - uBeam.xy;
+    float along = -p.x * uBeam.w + p.y * uBeam.z;
+    float across = p.x * uBeam.z + p.y * uBeam.w;
+    float ang = atan(across, max(along, 1.0));
+    float env = exp(-0.5 * ang * ang / (uBeamK.y * uBeamK.y * 4.0));
+    float a1 = ang * uBeamK.w;
+    float sh = 0.5 + 0.5 * sin(a1 * 61.0 + t * 0.31 + 1.6 * sin(a1 * 23.0 - t * 0.17));
+    float under = max(tt, 0.0);
+    col += vec3(0.85, 1.0, 1.0) * env * pow(sh, 6.0) * exp(-3.0 * under) * 0.22 * uBeamK.x;
+    // a bright film just inside every surface
+    float near = 1.0 - smoothstep(uTh, uTh + 0.55, d);
+    col += vec3(0.85, 0.98, 1.0) * 0.28 * near * near;
+    // water thrown above the rest line, the sky through it
+    float above = 1.0 - smoothstep(uLevel - 0.01, uLevel + 0.02, yd);
+    col = mix(col, mix(uTop, vec3(1.0), 0.32), above);
+    float aW = wet * mix(1.0, 0.8, above);
+    // the floor where the water has left it: sunlit, dry
+    vec3 dry = mix(bd, vec3(0.96, 0.94, 0.88), 0.35);
+    vec3 c = mix(dry, col, wet);
+    float a = max(aW, floorA * (1.0 - wet));
+    o = vec4(c * a, a);
+}
+`
+
+// Kelp ribbons, fish and crabs. Positions in metres; kind 0 kelp, 1 fish,
+// 2 crab. Masked by the water: fish only show in it, kelp and crabs faintly
+// out of it.
+const DECO_VS = /* glsl */ `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aP;
+layout(location = 1) in vec2 aUV;
+layout(location = 2) in float aKind;
+layout(location = 3) in vec3 aCol;
+layout(location = 4) in float aParam;
+uniform vec4 uMap;
+out vec2 vUV;
+out vec3 vCol;
+flat out float vKind;
+out float vP;
+void main() {
+    vUV = aUV;
+    vCol = aCol;
+    vKind = aKind;
+    vP = aParam;
+    gl_Position = vec4((aP.x - uMap.x) * uMap.z - 1.0, (aP.y - uMap.y) * uMap.w - 1.0, 0.0, 1.0);
+}
+`
+const DECO_FS = /* glsl */ `#version 300 es
+precision highp float;
+in vec2 vUV;
+in vec3 vCol;
+flat in float vKind;
+in float vP;
+${DENS_GLSL}
+uniform vec2 uRes;
+uniform float uTh;
+${WATER_GLSL}
+out vec4 o;
+float sdCapsule(vec2 p, vec2 a, vec2 b, float r) {
+    vec2 pa = p - a;
+    vec2 ba = b - a;
+    float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    return length(pa - ba * h) - r;
+}
+float sdEll(vec2 p, vec2 c, vec2 r) {
+    vec2 q = (p - c) / r;
+    return (length(q) - 1.0) * min(r.x, r.y);
+}
+void main() {
+    float cov;
+    vec3 col = vCol;
+    float dryA;
+    float fog;
+    if (vKind < 0.5) {
+        // kelp: u across (-1..1), v along (0 root, 1 tip)
+        float e = abs(vUV.x);
+        float aa = fwidth(vUV.x) + 1e-4;
+        cov = 1.0 - smoothstep(1.0 - 1.5 * aa, 1.0, e);
+        col *= (0.8 + 0.3 * (1.0 - e * e)) * (0.82 + 0.3 * vUV.y);
+        dryA = 0.12;
+        fog = 0.32;
+    } else if (vKind < 1.5) {
+        // fish, nose at +x, back at +y; uv spans the quad (aspect 1 : 0.62)
+        vec2 p = vec2(vUV.x, vUV.y * 0.62);
+        float body = sdEll(p, vec2(0.12, 0.0), vec2(0.6, 0.33));
+        float tx = -0.4 - p.x;
+        float ty = p.y - vP * 0.35 * max(tx, 0.0);
+        float tail = max(abs(ty) - (0.07 + 0.7 * tx), max(-tx - 0.02, tx - 0.54));
+        tail = max(tail, 0.8 * (tx - 0.42) - abs(ty));
+        float fin = sdCapsule(p, vec2(0.14, 0.26), vec2(-0.14, 0.33), 0.05);
+        float sd = min(min(body, tail), fin);
+        float aa = fwidth(sd) + 1e-4;
+        cov = 1.0 - smoothstep(-0.5 * aa, 0.5 * aa, sd);
+        col *= 0.84 + 0.3 * smoothstep(0.22, -0.22, p.y);
+        col = mix(col, col * 0.8, 1.0 - smoothstep(-aa, aa, max(tail, -body)));
+        float eye = length(p - vec2(0.5, 0.06)) - 0.05;
+        col = mix(col, vec3(0.07, 0.09, 0.12), 1.0 - smoothstep(-aa, aa, eye));
+        dryA = 0.0;
+        fog = 0.22;
+    } else {
+        // crab, facing the viewer; uv spans the quad (aspect 1 : 0.7)
+        vec2 p = vec2(vUV.x, vUV.y * 0.7);
+        vec2 q = vec2(abs(p.x), p.y);
+        float lift = vP;
+        float body = sdEll(p, vec2(0.0, -0.12), vec2(0.42, 0.24));
+        float arm = sdCapsule(q, vec2(0.3, -0.04), vec2(0.55, 0.16 + 0.04 * lift), 0.06);
+        vec2 cc = vec2(0.6, 0.27 + 0.04 * lift);
+        float claw = length(q - cc) - 0.17;
+        // the pincer's gap, cut from its outer top
+        vec2 nb = abs(q - cc - vec2(0.09, 0.05)) - vec2(0.11, 0.024);
+        claw = max(claw, -(length(max(nb, 0.0)) + min(max(nb.x, nb.y), 0.0)));
+        float legs = 1e3;
+        for (int i = 0; i < 3; i++) {
+            float fi = float(i);
+            float ph = sin(lift * 3.1 + fi * 2.1) * 0.05;
+            legs = min(legs, sdCapsule(q, vec2(0.28, -0.2 - 0.04 * fi), vec2(0.7 + 0.05 * fi, -0.44 + ph - 0.03 * fi), 0.03));
+        }
+        float eyes = min(sdCapsule(q, vec2(0.1, 0.06), vec2(0.13, 0.2), 0.022), length(q - vec2(0.13, 0.21)) - 0.045);
+        float sd = min(min(min(body, arm), min(claw, legs)), eyes);
+        float aa = fwidth(sd) + 1e-4;
+        cov = 1.0 - smoothstep(-0.5 * aa, 0.5 * aa, sd);
+        col *= 0.8 + 0.3 * smoothstep(-0.36, 0.1, p.y);
+        col = mix(col, col * 0.72, 1.0 - smoothstep(-aa, aa, legs));
+        col = mix(col, vec3(0.06, 0.05, 0.05), 1.0 - smoothstep(-aa, aa, length(q - vec2(0.13, 0.21)) - 0.025));
+        dryA = 0.35;
+        fog = 0.25;
+    }
+    if (cov <= 0.002) discard;
+    vec2 uv = gl_FragCoord.xy / uRes;
+    float d = dens(uv);
+    float wet = smoothstep(uTh * 0.8, uTh * 1.2, d);
+    col = mix(col * 0.6, mix(col, waterAt(1.0 - uv.y), fog), wet);
+    float a = cov * mix(dryA, 1.0, wet);
+    o = vec4(col * a, a);
+}
+`
+
+// The digits: SDF glyphs, white with a soft bevel, tinted where submerged.
+const DIGIT_VS = /* glsl */ `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aP;
+layout(location = 1) in vec2 aUV;
+layout(location = 2) in float aGy;
+uniform vec4 uMap;
+out vec2 vUV;
+out float vGy;
+void main() {
+    vUV = aUV;
+    vGy = aGy;
+    gl_Position = vec4((aP.x - uMap.x) * uMap.z - 1.0, (aP.y - uMap.y) * uMap.w - 1.0, 0.0, 1.0);
+}
+`
+const DIGIT_FS = /* glsl */ `#version 300 es
+precision highp float;
+in vec2 vUV;
+in float vGy;
+uniform sampler2D uAtlas;
+${DENS_GLSL}
+uniform vec2 uRes;
+uniform float uTh;
+${WATER_GLSL}
+out vec4 o;
+void main() {
+    float e = texture(uAtlas, vUV).r;
+    float sd = (0.5 - e) * ${(2 * SPREAD).toFixed(1)};
+    vec2 gr = vec2(dFdx(sd), dFdy(sd));
+    float fw = max(length(gr), 1e-4);
+    float cov = clamp(0.5 - sd / fw, 0.0, 1.0);
+    if (cov <= 0.0) discard;
+    vec2 n = gr / fw;
+    float edge = 1.0 - smoothstep(0.0, 7.0, -sd);
+    vec3 col = vec3(0.975, 0.97, 0.955) * mix(1.02, 0.86, vGy);
+    col *= 1.0 - 0.07 * edge + 0.03 * edge * n.y;
+    vec2 uv = gl_FragCoord.xy / uRes;
+    float d = dens(uv);
+    float wet = smoothstep(uTh - 0.07, uTh + 0.07, d);
+    vec3 under = col * vec3(0.8, 0.96, 0.98) + waterAt(1.0 - uv.y) * 0.1;
+    col = mix(col, under, wet);
+    o = vec4(col * cov, cov);
+}
+`
+
+// The pale rim on every water edge, drawn over everything else.
+const RIM_FS = /* glsl */ `#version 300 es
+precision highp float;
+${DENS_GLSL}
+uniform vec2 uRes;
+uniform vec2 uTexel;
+uniform float uTh;
+uniform float uW;     // half width, device px
+uniform float uRatio; // device px per density texel
+uniform float uDpr;
+out vec4 o;
+void main() {
+    vec2 uv = gl_FragCoord.xy / uRes;
+    float d = dens(uv);
+    if (d < uTh * 0.35 || d > uTh * 2.4) {
+        o = vec4(0.0);
+        return;
+    }
+    float gx = dens(uv + vec2(uTexel.x, 0.0)) - dens(uv - vec2(uTexel.x, 0.0));
+    float gy = dens(uv + vec2(0.0, uTexel.y)) - dens(uv - vec2(0.0, uTexel.y));
+    float g = length(vec2(gx, gy)) * 0.5 / uRatio;
+    float dist = (d - uTh) / max(g, 1e-5);
+    float line = 1.0 - smoothstep(uW * 0.6, uW + 1.0, abs(dist));
+    float halo = exp(-abs(dist) / (2.6 * uDpr)) * 0.22;
+    float glow = exp(-max(dist, 0.0) / (6.0 * uDpr)) * smoothstep(-1.0, 0.0, dist) * 0.12;
+    float a = clamp(line * 0.86 + halo + glow, 0.0, 1.0);
+    o = vec4(vec3(0.95, 1.0, 1.0) * a, a);
+}
+`
+
+// Loose drops: particles the solver found alone, as specks.
+const SPRAY_VS = /* glsl */ `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aP;
+uniform vec4 uMap;
+uniform float uPt;
+void main() {
+    if (aP.z >= 0.0) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        gl_PointSize = 1.0;
+        return;
+    }
+    gl_Position = vec4((aP.x - uMap.x) * uMap.z - 1.0, (aP.y - uMap.y) * uMap.w - 1.0, 0.0, 1.0);
+    gl_PointSize = uPt;
+}
+`
+const SPRAY_FS = /* glsl */ `#version 300 es
+precision highp float;
+out vec4 o;
+void main() {
+    vec2 c = gl_PointCoord * 2.0 - 1.0;
+    float r = length(c);
+    float a = 1.0 - smoothstep(0.8, 1.0, r);
+    if (a <= 0.0) discard;
+    float rim = smoothstep(0.4, 0.9, r);
+    float glint = 1.0 - smoothstep(0.0, 0.38, length(c - vec2(-0.3, -0.3)));
+    a *= 0.22 + 0.6 * rim + 0.6 * glint;
+    vec3 col = mix(vec3(0.72, 0.92, 0.97), vec3(1.0), clamp(rim * 0.5 + glint, 0.0, 1.0));
+    o = vec4(col * a, a);
+}
+`
+
+// The cloud tile. It repeats both ways, so noise and slots wrap on whole
+// periods, in integers: a float mod can land on the period itself on D3D.
+const CLOUD_NOISE_GLSL = /* glsl */ `
+ivec2 wrp(ivec2 c, ivec2 per) {
+    return ((c % per) + per) % per;
+}
+uint hsh(ivec2 c, int s) {
+    uint h = uint(c.x) * 1597334677u ^ uint(c.y) * 3812015801u ^ uint(s) * 2654435769u;
+    h ^= h >> 15;
+    h *= 2246822519u;
+    h ^= h >> 13;
+    h *= 3266489917u;
+    return h ^ (h >> 16);
+}
+float rnd(ivec2 c, int s) {
+    return float(hsh(c, s) >> 8) / 16777216.0;
+}
+vec2 grd(ivec2 c, int s) {
+    float a = 6.2831853 * rnd(c, s);
+    return vec2(cos(a), sin(a));
+}
+float gn(vec2 p, ivec2 per, int s) {
+    ivec2 i = ivec2(floor(p));
+    vec2 f = p - vec2(i);
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float a = dot(grd(wrp(i, per), s), f);
+    float b = dot(grd(wrp(i + ivec2(1, 0), per), s), f - vec2(1.0, 0.0));
+    float c = dot(grd(wrp(i + ivec2(0, 1), per), s), f - vec2(0.0, 1.0));
+    float d = dot(grd(wrp(i + ivec2(1, 1), per), s), f - vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y) * 1.4;
+}
+float fbmP(vec2 p, ivec2 per, int s, int n) {
+    float a = 0.5;
+    float t = 0.0;
+    for (int i = 0; i < n; i++) {
+        t += a * gn(p, per, s + i);
+        p *= 2.0;
+        per *= 2;
+        a *= 0.5;
+    }
+    return t;
+}
+// billows: round on top, creased between
+float bil(vec2 p, ivec2 per, int s, int n) {
+    float a = 0.5;
+    float t = 0.0;
+    for (int i = 0; i < n; i++) {
+        t += a * (1.0 - 2.0 * abs(gn(p, per, s + i)));
+        p *= 2.0;
+        per *= 2;
+        a *= 0.55;
+    }
+    return t;
+}
+// Worley: distance to the nearest of a jittered lattice of points
+float wor(vec2 p, ivec2 per, int s) {
+    ivec2 i = ivec2(floor(p));
+    vec2 f = p - vec2(i);
+    float d = 9.0;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            ivec2 c = ivec2(x, y);
+            ivec2 k = wrp(i + c, per);
+            vec2 o = vec2(c) + vec2(rnd(k, s), rnd(k, s + 57)) - f;
+            d = min(d, dot(o, o));
+        }
+    return sqrt(d);
+}
+`
+
+// R: cumulus density, its outline at 0.5, falling away past it so that Amount
+// can move the cut. B: the high wisps. A: a slow field, each cloud's own clock.
+const CLOUD_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+uniform vec2 uTile;
+${CLOUD_NOISE_GLSL}
+out vec4 o;
+const ivec2 GRID = ivec2(9, 3); // a slot for each cloud
+// One cumulus: domes along a flat base. p from its base centre, r its half
+// width and height, in slots. 1 deep inside, 0 on the outline, below it outside.
+float cumulus(vec2 p, vec2 r, ivec2 id) {
+    float f = -2.0;
+    for (int k = 0; k < 5; k++) {
+        float t = (float(k) + 0.5) / 5.0 * 2.0 - 1.0;
+        float cx = t * 0.72 + (rnd(id, 11 + k) - 0.5) * 0.24;
+        float top = (1.0 - t * t * 0.75) * mix(0.5, 1.0, rnd(id, 21 + k));
+        vec2 q = (p - vec2(cx * r.x, 0.0)) / vec2(r.x * (0.26 + 0.26 * top), r.y * top);
+        f = max(f, 1.0 - length(q));
+    }
+    return min(f, (p.y + 0.05 * r.y) / (0.22 * r.y));
+}
+void main() {
+    vec2 uv = gl_FragCoord.xy / uTile;
+    // the whole field is pushed about, so no outline runs true
+    vec2 wq = uv * vec2(24.0, 8.0);
+    vec2 wa = vec2(fbmP(wq, ivec2(24, 8), 3, 3), fbmP(wq + 5.2, ivec2(24, 8), 9, 3));
+    vec2 gw = uv * vec2(GRID) + wa * vec2(0.3, 0.09);
+    ivec2 c0 = ivec2(floor(gw));
+    float f = -2.0;
+    float hb = 1.0;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            ivec2 c = c0 + ivec2(x, y);
+            ivec2 id = wrp(c, GRID);
+            float rx = mix(0.55, 1.0, rnd(id, 1) * rnd(id, 2));
+            float ry = rx * mix(0.4, 0.62, rnd(id, 3));
+            vec2 pc = gw - (vec2(c) + vec2(rnd(id, 4), 0.2 + 0.6 * rnd(id, 5)));
+            // each its own strength, so a low Amount leaves fewer as well as smaller
+            float v = cumulus(pc, vec2(rx, ry), id) + mix(-0.75, 0.05, rnd(id, 6));
+            if (v > f) {
+                f = v;
+                hb = pc.y / ry;
+            }
+        }
+    // cauliflower: round bulges eaten into the outline, the underside left flat
+    float b = bil(uv * vec2(48.0, 16.0), ivec2(48, 16), 31, 4);
+    float w0 = 1.0 - wor(uv * vec2(48.0, 16.0), ivec2(48, 16), 41) * 1.25;
+    float w1 = 1.0 - wor(uv * vec2(96.0, 32.0), ivec2(96, 32), 43) * 1.25;
+    float w2 = 1.0 - wor(uv * vec2(192.0, 64.0), ivec2(192, 64), 47) * 1.25;
+    float puff = 0.6 * w0 + 0.32 * w1 + 0.16 * w2 - 0.36;
+    f += (0.62 * puff + 0.2 * b) * mix(0.3, 1.0, smoothstep(0.0, 0.4, hb));
+    // high wisps: thin veils combed along the wind
+    vec2 cq = uv + vec2(0.0, 0.05) * fbmP(uv * vec2(6.0, 2.0), ivec2(6, 2), 61, 2);
+    float n = fbmP(cq * vec2(6.0, 32.0), ivec2(6, 32), 71, 5);
+    float sheet = smoothstep(-0.05, 0.3, fbmP(uv * vec2(6.0, 2.0) + 1.3, ivec2(6, 2), 81, 3));
+    float clk = 0.5 + 0.9 * fbmP(uv * vec2(12.0, 4.0), ivec2(12, 4), 91, 2);
+    o = vec4(clamp(0.5 + 0.34 * f, 0.0, 1.0), 0.0, clamp(smoothstep(0.02, 0.42, n) * sheet, 0.0, 1.0), clamp(clk, 0.0, 1.0));
+}
+`
+
+// G: the sunlight reaching each point of the tile, marched through the
+// density toward the sun, with the billows' relief from its slope.
+const CLOUD_LIGHT_FS = /* glsl */ `#version 300 es
+precision highp float;
+uniform sampler2D uD;
+uniform vec2 uTile;
+uniform vec2 uSun; // a tile-space step toward the sun
+out vec4 o;
+float dn(vec2 uv) {
+    return clamp((texture(uD, uv).r - 0.46) / 0.24, 0.0, 1.0);
+}
+void main() {
+    vec2 uv = gl_FragCoord.xy / uTile;
+    vec4 c = texture(uD, uv);
+    float od = 0.0;
+    vec2 p = uv;
+    for (int i = 0; i < 18; i++) {
+        p += uSun * (0.5 + float(i) * 0.09);
+        od += dn(p);
+    }
+    float far = exp(-od * 0.13);
+    vec2 e = 1.5 / uTile;
+    vec2 gr = vec2(texture(uD, uv + vec2(e.x, 0.0)).r - texture(uD, uv - vec2(e.x, 0.0)).r, texture(uD, uv + vec2(0.0, e.y)).r - texture(uD, uv - vec2(0.0, e.y)).r);
+    vec3 n = normalize(vec3(-gr * 15.0, 1.0));
+    vec3 sun = normalize(vec3(uSun * uTile, 42.0));
+    float rel = clamp(dot(n, sun) * 0.5 + 0.5, 0.0, 1.0);
+    o = vec4(c.r, clamp(far * 0.72 + (rel - 0.45) * 0.9 + 0.16, 0.0, 1.0), c.b, c.a);
+}
+`
+
+// The sky, every frame: its gradient and three sheets of the tile, each a few
+// texture reads. Everything the Clouds group sets is read here, so all of it
+// is live; only the tile itself is baked.
+const SKY_FS = /* glsl */ `#version 300 es
+precision highp float;
+uniform sampler2D uTile;
+uniform vec2 uRes;
+uniform float uS;     // composition height, drawn px
+uniform vec3 uTop;    // the sky at the top, and at the waterline
+uniform vec3 uLow;
+uniform float uLine;  // the waterline, as a share of the frame from the top
+uniform vec3 uCloud;
+uniform vec3 uShade;
+uniform vec4 uDrift;  // near sheet's tile offset, far sheet's
+uniform vec2 uWisp;   // the wisps' tile offset
+uniform vec4 uKeep;   // cut, softness, wisps, fade
+uniform float uSize;  // tiles per composition height
+uniform vec4 uBillow; // flow phases a, b, weight of b, amplitude
+uniform vec2 uGrow;   // clock, depth
+out vec4 o;
+// Density, light: the tile carried a little way along a slow flow, then
+// faded to the same read half a cycle on before it has gone far.
+vec2 sheet(vec2 uv) {
+    vec2 fl = vec2(sin(uv.y * ${(4 * Math.PI).toFixed(5)} + 1.3 * sin(uv.x * ${(2 * Math.PI).toFixed(5)})), sin(uv.x * ${(6 * Math.PI).toFixed(5)} + uv.y * ${(2 * Math.PI).toFixed(5)})) * uBillow.w;
+    vec4 c = mix(texture(uTile, uv + fl * uBillow.x), texture(uTile, uv + fl * uBillow.y), uBillow.z);
+    return vec2(c.r + uGrow.y * sin(uGrow.x + c.a * ${(4 * Math.PI).toFixed(5)}), c.g);
+}
+void main() {
+    vec2 q = vec2(gl_FragCoord.x - 0.5 * uRes.x, gl_FragCoord.y - uRes.y) / uS;
+    float yd = 1.0 - gl_FragCoord.y / uRes.y;
+    float toLine = yd / max(uLine, 0.05);
+    vec3 col = mix(uTop, uLow, clamp(toLine, 0.0, 1.0));
+    if (uKeep.w > 0.0 && toLine < 1.35) {
+        vec2 tile = vec2(uSize, uSize * ${CLOUD_TILE.toFixed(1)});
+        float gone = 1.0 - smoothstep(1.1, 1.35, toLine);
+        // high wisps, behind everything
+        col = mix(col, uCloud, min(texture(uTile, q * tile * 0.625 + uWisp).b * uKeep.z, 0.8) * uKeep.w * gone);
+        // far cumulus, low in the sky, small and pale
+        vec2 fa = sheet(q * tile * 2.0 + uDrift.zw);
+        float af = smoothstep(uKeep.x - uKeep.y, uKeep.x + uKeep.y, fa.x) * smoothstep(0.55, 0.95, toLine);
+        col = mix(col, mix(mix(uShade, uCloud, fa.y), uLow, 0.38), af * 0.95 * uKeep.w * gone);
+        // near cumulus, hazing toward the waterline
+        vec2 ne = sheet(q * tile + uDrift.xy);
+        float an = smoothstep(uKeep.x - uKeep.y, uKeep.x + uKeep.y, ne.x);
+        col = mix(col, mix(mix(uShade, uCloud, ne.y), uLow, 0.22 * smoothstep(0.35, 1.05, toLine)), an * uKeep.w * gone);
+    }
+    // a hair of dither: the gradient spans few 8-bit steps
+    o = vec4(col + (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0, 1.0);
+}
+`
+
+// ---------------------------------------------------------------- life
+
+interface Fish {
+    x: number
+    y: number
+    dir: number
+    face: number
+    speed: number
+    L: number
+    col: V3
+    yT: number
+    phase: number
+    turn: number
+    vx: number
+    vy: number
+}
+interface Crab {
+    x: number
+    dir: number
+    walk: number
+    timer: number
+    phase: number
+    size: number
+    col: V3
+}
+interface Kelp {
+    x: number
+    H: number
+    phase: number
+    bend: number
+    bendV: number
+    col: V3
+    seed: number
+}
+
+// ---------------------------------------------------------------- component
+
+/**
+ * @framerSupportedLayoutWidth any
+ * @framerSupportedLayoutHeight any
+ * @framerIntrinsicWidth 1200
+ * @framerIntrinsicHeight 675
+ */
+export default function TurquoiseCay(props: TurquoiseCayProps) {
     const {
-        tint = "#005980",
-        backgroundColor = "#000000",
-        speed = 100,
-        scale = 1,
-        contrast = 8,
-        iterations = 5,
-        opacity = 100,
-        blur = 4,
-        animation = true,
-        pointerStrength = 40,
-        width,
-        height,
+        digits = DEFAULTS.digits,
+        background = DEFAULTS.background,
+        waterLevel = DEFAULTS.waterLevel,
+        waterColor = DEFAULTS.waterColor,
+        life,
+        clouds,
+        digitSize = DEFAULTS.digitSize,
+        placement,
+        entrance,
+        interaction,
+        speed = DEFAULTS.speed,
+        advanced,
         style,
     } = props
+    const lf = { ...DEFAULT_LIFE, ...life }
+    const cl = { ...DEFAULT_CLOUDS, ...clouds }
+    const pl = { ...DEFAULT_PLACEMENT, ...placement }
+    const en = { ...DEFAULT_ENTRANCE, ...entrance }
+    const ia = { ...DEFAULT_INTERACTION, ...interaction }
+    const adv = { ...DEFAULT_ADVANCED, ...advanced }
 
-    const sizeRef = useRef({ w: 0, h: 0 })
-    sizeRef.current = {
-        w: Number.isFinite(width) ? (width as number) : 0,
-        h: Number.isFinite(height) ? (height as number) : 0,
-    }
-
+    const rootRef = useRef<HTMLDivElement>(null)
     const canvasRef = useRef<HTMLCanvasElement>(null)
-    const tintRef = useRef<[number, number, number]>([0, 0.35, 0.5])
-    const speedRef = useRef(0.5)
-    const scaleRef = useRef(1)
-    const contrastRef = useRef(8)
-    const iterationsRef = useRef(5)
-    const animationRef = useRef(true)
-    const pointerRef = useRef({ x: 0.5, y: 0.5 })
-    const pointerActiveRef = useRef(0)
-    const pointerActiveTargetRef = useRef(0)
-    const pointerStrengthRef = useRef(0.4)
+    const beamRef = useRef<HTMLDivElement>(null)
+    const skyRef = useRef<HTMLCanvasElement>(null)
+    const handlesRef = useRef<HTMLDivElement>(null)
+    const wakeRef = useRef<() => void>(() => {})
+    const [fallback, setFallback] = useState(false)
 
-    tintRef.current = parseColor(tint)
-    speedRef.current = ((Number.isFinite(speed) ? speed : 100) / 100) * 0.5
-    scaleRef.current = Number.isFinite(scale) ? scale : 1
-    contrastRef.current = Number.isFinite(contrast) ? contrast : 8
-    iterationsRef.current = Number.isFinite(iterations)
-        ? Math.round(iterations)
-        : 5
-    animationRef.current = animation !== false
-    pointerStrengthRef.current = Number.isFinite(pointerStrength)
-        ? pointerStrength / 100
-        : 0.4
-    const safeBlur = Number.isFinite(blur) ? blur : 0
-    const safeOpacity = Number.isFinite(opacity) ? opacity / 100 : 1
+    const cfg = { digits, background, waterLevel, waterColor, lf, cl, digitSize, pl, en, ia, speed, adv }
+    const live = useRef({ cfg })
+    live.current.cfg = cfg
+
+    // A prop edit wakes a settled loop.
+    useEffect(() => {
+        wakeRef.current()
+    })
 
     useEffect(() => {
+        const root = rootRef.current
         const canvas = canvasRef.current
-        if (!canvas) return
+        const beamEl = beamRef.current
+        const handleBox = handlesRef.current
+        if (!root || !canvas) return
 
-        const gl = canvas.getContext("webgl")
+        const glOpts: WebGLContextAttributes = {
+            alpha: true,
+            premultipliedAlpha: true,
+            antialias: false,
+            depth: false,
+            stencil: false,
+            powerPreference: "low-power",
+            preserveDrawingBuffer: false,
+        }
+        let gl = canvas.getContext("webgl2", glOpts)
         if (!gl) {
-            console.error("WebGL not supported")
+            setFallback(true)
             return
         }
 
-        const vs = compileShader(gl, gl.VERTEX_SHADER, VERTEX_SRC)
-        const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SRC)
-        if (!vs || !fs) return
-
-        const program = gl.createProgram()
-        if (!program) return
-        gl.attachShader(program, vs)
-        gl.attachShader(program, fs)
-        gl.linkProgram(program)
-        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-            console.error("Program link error:", gl.getProgramInfoLog(program))
-            return
+        // ------------------------------------------------------ size
+        let W = root.clientWidth || REF_W
+        let H = root.clientHeight || REF_H
+        let sizeDirty = true
+        const view = { shown: 1, shownDirty: true, left: 0, top: 0, rectDirty: true }
+        const setVars = () => {
+            const S = Math.min(H, W / REF_ASPECT)
+            root.style.setProperty("--s", `${S}px`)
+            root.style.setProperty("--w", `${W}px`)
+            root.style.setProperty("--h", `${H}px`)
+            root.style.setProperty("--ct", `${(H - S) / 2}px`)
+            root.style.setProperty("--cl", `${(W - REF_ASPECT * S) / 2}px`)
         }
-        gl.useProgram(program)
+        setVars()
+        const ro = new ResizeObserver((es) => {
+            const r = es[0].contentRect
+            if (r.width > 0 && r.height > 0 && (r.width !== W || r.height !== H)) {
+                W = r.width
+                H = r.height
+                sizeDirty = true
+                view.shownDirty = true
+                view.rectDirty = true
+                setVars()
+                wake()
+            }
+        })
+        ro.observe(root)
 
-        const buffer = gl.createBuffer()
-        gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
-        gl.bufferData(
-            gl.ARRAY_BUFFER,
-            new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
-            gl.STATIC_DRAW
-        )
-        const posLoc = gl.getAttribLocation(program, "a_position")
-        gl.enableVertexAttribArray(posLoc)
-        gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0)
+        const mq = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null
+        let reduced = !!mq?.matches
+        const onMq = () => {
+            reduced = !!mq?.matches
+            wake()
+        }
+        mq?.addEventListener?.("change", onMq)
 
-        const uResolution = gl.getUniformLocation(program, "iResolution")
-        const uTime = gl.getUniformLocation(program, "iTime")
-        const uSpeed = gl.getUniformLocation(program, "u_speed")
-        const uTint = gl.getUniformLocation(program, "u_tint")
-        const uScale = gl.getUniformLocation(program, "u_scale")
-        const uContrast = gl.getUniformLocation(program, "u_contrast")
-        const uIterations = gl.getUniformLocation(program, "u_iterations")
-        const uPointer = gl.getUniformLocation(program, "u_pointer")
-        const uPointerStrength = gl.getUniformLocation(
-            program,
-            "u_pointerStrength"
-        )
+        // ------------------------------------------------------ GL objects
+        type Prog = { p: WebGLProgram; u: Record<string, WebGLUniformLocation | null> }
+        const P: Record<string, Prog | null> = {}
+        let lost = false
+        let vaoTri: WebGLVertexArrayObject | null = null
+        let vaoPart: WebGLVertexArrayObject | null = null
+        let vaoDeco: WebGLVertexArrayObject | null = null
+        let vaoDigit: WebGLVertexArrayObject | null = null
+        let bufPart: WebGLBuffer | null = null
+        let bufDeco: WebGLBuffer | null = null
+        let bufDigit: WebGLBuffer | null = null
+        let atlasTex: WebGLTexture | null = null
+        let atlasKey = ""
+        const dt_ = {
+            w: 0,
+            h: 0,
+            fbo: null as WebGLFramebuffer | null,
+            tex: null as WebGLTexture | null,
+            fbo2: null as WebGLFramebuffer | null,
+            tex2: null as WebGLTexture | null,
+            // the field as drawn: the fresh one folded in over ≈SURF_TAU
+            fboA: null as WebGLFramebuffer | null,
+            texA: null as WebGLTexture | null,
+            fresh: true,
+            float: false,
+        }
+        // the still water and the digits over it, cached while nothing moves
+        type Layer = { w: number; h: number; tex: WebGLTexture | null; fbo: WebGLFramebuffer | null }
+        const layers: Layer[] = [
+            { w: 0, h: 0, tex: null, fbo: null },
+            { w: 0, h: 0, tex: null, fbo: null },
+        ]
+        let layerVer = -1
+        // the baked scene behind the water
+        const backL: Layer = { w: 0, h: 0, tex: null, fbo: null }
+        let backKey = ""
+        let backWant = ""
+        let backSince = 0
+        let sceneVer = 0
+        let maxPoint = 64
 
-        const start = performance.now()
-        let rafId = 0
-        let frozenT = 0
+        const compile = (g: WebGL2RenderingContext, vsSrc: string, fsSrc: string, names: string[]): Prog | null => {
+            const vs = g.createShader(g.VERTEX_SHADER)
+            const fs = g.createShader(g.FRAGMENT_SHADER)
+            const p = g.createProgram()
+            if (!vs || !fs || !p) return null
+            g.shaderSource(vs, vsSrc)
+            g.shaderSource(fs, fsSrc)
+            g.compileShader(vs)
+            g.compileShader(fs)
+            g.attachShader(p, vs)
+            g.attachShader(p, fs)
+            g.linkProgram(p)
+            if (!g.getProgramParameter(p, g.LINK_STATUS)) {
+                console.warn("TurquoiseCay:", g.getShaderInfoLog(vs) || g.getShaderInfoLog(fs) || g.getProgramInfoLog(p))
+                return null
+            }
+            g.deleteShader(vs)
+            g.deleteShader(fs)
+            const u: Record<string, WebGLUniformLocation | null> = {}
+            for (const n of names) u[n] = g.getUniformLocation(p, n)
+            return { p, u }
+        }
 
-        const draw = () => {
-            const dpr = Math.min(window.devicePixelRatio || 1, 2)
-            const cw = sizeRef.current.w || canvas.clientWidth || 300
-            const ch = sizeRef.current.h || canvas.clientHeight || 300
-            const bw = Math.max(1, Math.round(cw * dpr))
-            const bh = Math.max(1, Math.round(ch * dpr))
-            if (canvas.width !== bw || canvas.height !== bh) {
-                canvas.width = bw
-                canvas.height = bh
-                gl.viewport(0, 0, bw, bh)
+        const build = () => {
+            const g = gl!
+            const water = ["uTop", "uLevel"]
+            P.splat = compile(g, SPLAT_VS, SPLAT_FS, ["uMap", "uRise", "uPt", "uK"])
+            P.blit = compile(g, TRI_VS, BLIT_FS, ["uTex"])
+            P.blur = compile(g, TRI_VS, BLUR_FS, ["uSrc", "uDir", "uMax"])
+            P.back = compile(g, TRI_VS, BACK_FS, ["uRes", "uS", "uHor", "uTop", "uLevel"])
+            P.water = compile(g, TRI_VS, WATER_FS, ["uDens", "uEdge", "uDUV", "uSwell", "uRes", "uDK", "uTh", "uAlpha", "uBeam", "uBeamK", "uBack", "uHor", "uS", ...water])
+            P.deco = compile(g, DECO_VS, DECO_FS, ["uMap", "uDens", "uEdge", "uDUV", "uSwell", "uRes", "uDK", "uTh", ...water])
+            P.digit = compile(g, DIGIT_VS, DIGIT_FS, ["uMap", "uAtlas", "uDens", "uEdge", "uDUV", "uSwell", "uRes", "uDK", "uTh", ...water])
+            P.rim = compile(g, TRI_VS, RIM_FS, ["uDens", "uEdge", "uDUV", "uSwell", "uRes", "uTexel", "uDK", "uTh", "uW", "uRatio", "uDpr"])
+            P.spray = compile(g, SPRAY_VS, SPRAY_FS, ["uMap", "uPt"])
+            for (const k of ["splat", "blit", "blur", "back", "water", "deco", "digit", "rim", "spray"])
+                if (!P[k]) {
+                    lost = true
+                    setFallback(true)
+                    return
+                }
+            vaoTri = g.createVertexArray()
+            // particles (+ ghost samples): x, y, weight
+            bufPart = g.createBuffer()
+            vaoPart = g.createVertexArray()
+            g.bindVertexArray(vaoPart)
+            g.bindBuffer(g.ARRAY_BUFFER, bufPart)
+            g.enableVertexAttribArray(0)
+            g.vertexAttribPointer(0, 3, g.FLOAT, false, 12, 0)
+            // deco: x, y, u, v, kind, r, g, b, param
+            bufDeco = g.createBuffer()
+            vaoDeco = g.createVertexArray()
+            g.bindVertexArray(vaoDeco)
+            g.bindBuffer(g.ARRAY_BUFFER, bufDeco)
+            const st = 36
+            g.enableVertexAttribArray(0)
+            g.vertexAttribPointer(0, 2, g.FLOAT, false, st, 0)
+            g.enableVertexAttribArray(1)
+            g.vertexAttribPointer(1, 2, g.FLOAT, false, st, 8)
+            g.enableVertexAttribArray(2)
+            g.vertexAttribPointer(2, 1, g.FLOAT, false, st, 16)
+            g.enableVertexAttribArray(3)
+            g.vertexAttribPointer(3, 3, g.FLOAT, false, st, 20)
+            g.enableVertexAttribArray(4)
+            g.vertexAttribPointer(4, 1, g.FLOAT, false, st, 32)
+            // digits: x, y, u, v, gy
+            bufDigit = g.createBuffer()
+            vaoDigit = g.createVertexArray()
+            g.bindVertexArray(vaoDigit)
+            g.bindBuffer(g.ARRAY_BUFFER, bufDigit)
+            g.enableVertexAttribArray(0)
+            g.vertexAttribPointer(0, 2, g.FLOAT, false, 20, 0)
+            g.enableVertexAttribArray(1)
+            g.vertexAttribPointer(1, 2, g.FLOAT, false, 20, 8)
+            g.enableVertexAttribArray(2)
+            g.vertexAttribPointer(2, 1, g.FLOAT, false, 20, 16)
+            g.bindVertexArray(null)
+            dt_.float = !!g.getExtension("EXT_color_buffer_float")
+            dt_.w = dt_.h = 0
+            dt_.fbo = null
+            dt_.tex = null
+            dt_.fbo2 = null
+            dt_.tex2 = null
+            dt_.fboA = null
+            dt_.texA = null
+            for (const L of layers) {
+                L.w = L.h = 0
+                L.tex = null
+                L.fbo = null
+            }
+            backL.w = backL.h = 0
+            backL.tex = null
+            backL.fbo = null
+            backKey = ""
+            atlasTex = null
+            atlasKey = ""
+            const pr = g.getParameter(g.ALIASED_POINT_SIZE_RANGE) as Float32Array | null
+            maxPoint = pr ? pr[1] : 64
+            uCache.clear()
+        }
+
+        // ------------------------------------------------------ uniform cache
+        // Upload a uniform only when its value changed (per program).
+        const uCache = new Map<WebGLUniformLocation, Float64Array>()
+        const u1 = (l: WebGLUniformLocation | null, a: number) => {
+            if (!l) return
+            let c = uCache.get(l)
+            if (!c) uCache.set(l, (c = new Float64Array([NaN, NaN, NaN, NaN])))
+            if (c[0] === a) return
+            c[0] = a
+            gl!.uniform1f(l, a)
+        }
+        const u2 = (l: WebGLUniformLocation | null, a: number, b: number) => {
+            if (!l) return
+            let c = uCache.get(l)
+            if (!c) uCache.set(l, (c = new Float64Array([NaN, NaN, NaN, NaN])))
+            if (c[0] === a && c[1] === b) return
+            c[0] = a
+            c[1] = b
+            gl!.uniform2f(l, a, b)
+        }
+        const u3 = (l: WebGLUniformLocation | null, a: number, b: number, d: number) => {
+            if (!l) return
+            let c = uCache.get(l)
+            if (!c) uCache.set(l, (c = new Float64Array([NaN, NaN, NaN, NaN])))
+            if (c[0] === a && c[1] === b && c[2] === d) return
+            c[0] = a
+            c[1] = b
+            c[2] = d
+            gl!.uniform3f(l, a, b, d)
+        }
+        const u4 = (l: WebGLUniformLocation | null, a: number, b: number, d: number, e: number) => {
+            if (!l) return
+            let c = uCache.get(l)
+            if (!c) uCache.set(l, (c = new Float64Array([NaN, NaN, NaN, NaN])))
+            if (c[0] === a && c[1] === b && c[2] === d && c[3] === e) return
+            c[0] = a
+            c[1] = b
+            c[2] = d
+            c[3] = e
+            gl!.uniform4f(l, a, b, d, e)
+        }
+        const ui = (l: WebGLUniformLocation | null, a: number) => {
+            if (!l) return
+            let c = uCache.get(l)
+            if (!c) uCache.set(l, (c = new Float64Array([NaN, NaN, NaN, NaN])))
+            if (c[0] === a) return
+            c[0] = a
+            gl!.uniform1i(l, a)
+        }
+        build()
+
+        const sizeLayer = (g: WebGL2RenderingContext, L: Layer, pw: number, ph: number) => {
+            const exact = L === backL
+            const w = exact ? pw : Math.ceil(pw / 64) * 64
+            const h = exact ? ph : Math.ceil(ph / 64) * 64
+            // (the bake is read by uv across the whole texture, so a texture any
+            // larger than it leaves a stale strip of the old bake beside it)
+            if (exact ? L.tex && L.w === w && L.h === h : L.tex && L.w >= w && L.h >= h && L.w <= w + 128 && L.h <= h + 128) return
+            g.deleteFramebuffer(L.fbo)
+            g.deleteTexture(L.tex)
+            L.w = w
+            L.h = h
+            L.tex = g.createTexture()
+            g.bindTexture(g.TEXTURE_2D, L.tex)
+            g.texStorage2D(g.TEXTURE_2D, 1, g.RGBA8, w, h)
+            g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, exact ? g.LINEAR : g.NEAREST)
+            g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, exact ? g.LINEAR : g.NEAREST)
+            g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_S, g.CLAMP_TO_EDGE)
+            g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_T, g.CLAMP_TO_EDGE)
+            L.fbo = g.createFramebuffer()
+            g.bindFramebuffer(g.FRAMEBUFFER, L.fbo)
+            g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.TEXTURE_2D, L.tex, 0)
+            g.bindFramebuffer(g.FRAMEBUFFER, null)
+            layerVer = -1
+        }
+
+        const sizeDensity = (g: WebGL2RenderingContext, vw: number, vh: number) => {
+            const w = Math.ceil(vw / 32) * 32
+            const h = Math.ceil(vh / 32) * 32
+            if (dt_.w === w && dt_.h === h && dt_.tex) return
+            g.deleteFramebuffer(dt_.fbo)
+            g.deleteTexture(dt_.tex)
+            g.deleteFramebuffer(dt_.fbo2)
+            g.deleteTexture(dt_.tex2)
+            g.deleteFramebuffer(dt_.fboA)
+            g.deleteTexture(dt_.texA)
+            dt_.w = w
+            dt_.h = h
+            const mk = (fmt: number) => {
+                const t = g.createTexture()
+                g.bindTexture(g.TEXTURE_2D, t)
+                g.texStorage2D(g.TEXTURE_2D, 1, fmt, w, h)
+                g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.LINEAR)
+                g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, g.LINEAR)
+                g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_S, g.CLAMP_TO_EDGE)
+                g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_T, g.CLAMP_TO_EDGE)
+                const f = g.createFramebuffer()
+                g.bindFramebuffer(g.FRAMEBUFFER, f)
+                g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.TEXTURE_2D, t, 0)
+                const ok = g.checkFramebufferStatus(g.FRAMEBUFFER) === g.FRAMEBUFFER_COMPLETE
+                g.bindFramebuffer(g.FRAMEBUFFER, null)
+                return { t, f, ok }
+            }
+            let r = dt_.float ? mk(g.R16F) : null
+            if (!r || !r.ok) {
+                if (r) {
+                    g.deleteTexture(r.t)
+                    g.deleteFramebuffer(r.f)
+                }
+                dt_.float = false
+                r = mk(g.RGBA8)
+            }
+            dt_.tex = r.t
+            dt_.fbo = r.f
+            const r2 = mk(dt_.float ? g.R16F : g.RGBA8)
+            dt_.tex2 = r2.t
+            dt_.fbo2 = r2.f
+            const rA = mk(dt_.float ? g.R16F : g.RGBA8)
+            dt_.texA = rA.t
+            dt_.fboA = rA.f
+            dt_.fresh = true
+            densDirty = true
+        }
+
+        // ------------------------------------------------------ world
+        let tank: Tank | null = null
+        let tankKey = ""
+        let bodies: Body[] = []
+        let glyphSet: GlyphSet | null = null
+        let glyphKey = ""
+        let glyphChars = ""
+        // the characters' size, as a share of Digit Size, so the row fits the frame
+        let fitK = 1
+        let fontsReady = 0
+        let S = Math.min(H, W / REF_ASPECT)
+        let frameDt = 1 / 60 // the frame's time, for a resize's stretch velocity
+        let simulated = false // the water has been stepped at least once
+        let Wm = (SIM_S * W) / S
+        let Hm = (SIM_S * H) / S
+        let densDirty = true
+        let simAwake = true
+        let calmFor = 0
+        let quietFor = 0
+        // the solver's own cost ladder: fewer iterations, then fewer particles
+        let simTier = 0
+        let simScale = 1
+        let costEma = 0
+        let costN = 0
+        let slowSteps = 0
+        // anything that stirs the water wakes the solver and restarts its quiet clock
+        const disturb = () => {
+            simAwake = true
+            quietFor = 0
+            calmFor = 0
+            idleRate = false
+        }
+        // Still water with only the fish, kelp and crabs moving (34–68 px/s,
+        // 1–2 px a step at 30 fps) is drawn every other vsync: every presented
+        // frame costs the browser a full composite, which is what warms a
+        // laptop. Any input brings full rate back on the next vsync.
+        let idleRate = false
+        let clock = 0 // entrance clock, s
+        let simT = 0 // scaled time for life and light
+        let entranceDone = false
+        let started = false
+        const probeOut = new Float64Array(3)
+        const flowOut = new Float64Array(3)
+        let fish: Fish[] = []
+        let crabs: Crab[] = []
+        let kelp: Kelp[] = []
+        let lifeKey = ""
+
+        const level = () => clamp(num(live.current.cfg.waterLevel, DEFAULTS.waterLevel), 5, 85) / 100
+        const gravity = () => clamp(num(live.current.cfg.adv.gravity, DEFAULT_ADVANCED.gravity), 0.5, 40)
+        const density = () => clamp(num(live.current.cfg.adv.digitDensity, DEFAULT_ADVANCED.digitDensity), 0.1, 0.95)
+
+        // where the digits rest on still water: the waterline at the height
+        // that leaves `density` of the samples under it
+        const restOffset = (g: Glyph) => {
+            if (g.n === 0) return 0
+            const ys = Array.from(g.sy).sort((a, b) => a - b)
+            return ys[Math.min(ys.length - 1, Math.floor(density() * ys.length))]
+        }
+
+        // the digits' slots along the drop line, centred on the tank
+        const slotPos = (i: number, n: number, out: number[]) => {
+            const c = live.current.cfg
+            const size = (clamp(num(c.digitSize, 100), 20, 300) / 100) * fitK
+            const pitch = DIGIT_PITCH * SIM_S * size
+            const gap = (DIGIT_PITCH - 0.2) * SIM_S * size
+            const gs = glyphSet ? glyphSet.glyphs : []
+            const wid = (k: number) => (gs[k] && !gs[k].empty ? (gs[k].w - 2 * (SPREAD + 3)) / gs[k].pxm : pitch - gap)
+            // centres along the line, then centred on the frame
+            let at = 0
+            let off = 0
+            for (let k = 0; k < n; k++) {
+                if (k > 0) at += Math.max(pitch, (wid(k - 1) + wid(k)) / 2 + gap)
+                if (k === i) off = at
+            }
+            off -= at / 2
+            out[0] = (tank ? tank.h : 0) + Wm / 2 + off
+            out[1] = 0
+        }
+        const slotTmp = [0, 0]
+        // the row's full width, outer ink edge to outer ink edge, for glyphs
+        // built at `size`
+        const rowSpan = (gs: Glyph[], size: number) => {
+            const n = gs.length
+            if (n === 0) return 0
+            const pitch = DIGIT_PITCH * SIM_S * size
+            const gap = (DIGIT_PITCH - 0.2) * SIM_S * size
+            const wid = (k: number) => (!gs[k].empty ? (gs[k].w - 2 * (SPREAD + 3)) / gs[k].pxm : pitch - gap)
+            let at = 0
+            for (let k = 1; k < n; k++) at += Math.max(pitch, (wid(k - 1) + wid(k)) / 2 + gap)
+            return at + wid(0) / 2 + wid(n - 1) / 2
+        }
+
+        const makeBody = (g: Glyph, i: number, n: number, animate: boolean, releaseAt: number): Body => {
+            slotPos(i, n, slotTmp)
+            const b: Body = {
+                g,
+                slot: i,
+                x: slotTmp[0],
+                y: 0,
+                a: 0,
+                vx: 0,
+                vy: 0,
+                w: 0,
+                m: 1,
+                I: 1,
+                wet: new Float32Array(g.n),
+                cwet: new Float32Array(g.cn),
+                wetFrac: 0,
+                released: !animate,
+                releaseAt: 0,
+                entering: animate,
+                jx: 0,
+                jy: 0,
+                jt: 0,
+                held: false,
+                qx: NaN,
+                qy: 0,
+                qa: 0,
+                hx: NaN,
+                hy: 0,
+                px: 0,
+                py: 0,
+                pa: 0,
+                drift: 1,
+                gx: 0,
+                gy: 0,
+                splashReady: true,
+            }
+            massOf(b, density())
+            const th = tank ? tank.h : 0
+            if (animate) {
+                // let go from rest high enough to cross the top edge at DROP_V
+                const gS = gravity() / SIM_S
+                const fall = (DROP_V * DROP_V) / (2 * gS)
+                b.y = th + Hm - g.bot + fall * SIM_S + slotTmp[1]
+                b.releaseAt = releaseAt
+                // the clip's first digit comes in a little turned
+                const rnd = mulberry(1013 + i * 31)
+                b.a += (rnd() - 0.5) * 0.18
+                b.w = (rnd() - 0.5) * 0.5
+            } else {
+                b.y = th + level() * Hm - restOffset(g) + slotTmp[1]
+                b.wetFrac = density()
+                b.wet.fill(0)
+            }
+            return b
+        }
+
+        const ensureGlyphs = (now: number) => {
+            const c = live.current.cfg
+            const chars = charsOf(c.digits)
+            const size = clamp(num(c.digitSize, 100), 20, 300) / 100
+            const spacing = tank ? tank.dx : 0.03
+            // sample spacing in 25% steps: a resize drag doesn't rebuild per frame
+            const sq = Math.round(Math.log(spacing) / Math.log(1.25))
+            // the frame's width in 5% steps, for the fit
+            const wq = Math.round(Math.log(Wm) / Math.log(1.05))
+            const key = `${chars.join("\u0001")}|${size}|${sq}|${fontsReady}|${wq}`
+            if (key === glyphKey) return
+            const first = !glyphSet
+            glyphKey = key
+            const halo = tank ? tank.h * 0.9 : 0.05
+            const prevFit = fitK
+            glyphSet = buildGlyphs(chars, SANS, DIGIT_H * SIM_S * size, spacing, halo)
+            // too wide for the frame: every character shrinks together (the
+            // row scales linearly with the glyph size, so one rebuild fits it)
+            const span = rowSpan(glyphSet.glyphs, size)
+            const avail = ROW_FIT * Wm
+            fitK = span > avail ? avail / span : 1
+            if (fitK < 1) glyphSet = buildGlyphs(chars, SANS, DIGIT_H * SIM_S * size * fitK, spacing, halo)
+            glyphSet.key = key
+            atlasKey = ""
+            const charsKey = chars.join("\u0001")
+            const relayout = !first && (charsKey !== glyphChars || Math.abs(fitK - prevFit) > 1e-3)
+            glyphChars = charsKey
+            // keep the bodies there are, reshaped; new ones drop in, extras go
+            const next: Body[] = []
+            const n = glyphSet.glyphs.length
+            const animate = !!c.en.animate && !reduced
+            const stagger = clamp(num(c.en.stagger, DEFAULT_ENTRANCE.stagger), 0, 2)
+            for (let i = 0; i < n; i++) {
+                const g = glyphSet.glyphs[i]
+                const old = bodies[i]
+                if (old) {
+                    old.g = g
+                    old.slot = i
+                    massOf(old, density())
+                    if (relayout) {
+                        // the row changed: each kept character moves to its new slot
+                        slotPos(i, n, slotTmp)
+                        old.x = slotTmp[0]
+                        old.vx = 0
+                        old.qx = NaN
+                    }
+                    next.push(old)
+                } else if (first) {
+                    // the entrance: let go on the entrance clock, staggered
+                    next.push(makeBody(g, i, n, animate, DROP_T0 + i * stagger))
+                } else {
+                    // a character added later drops in straight away
+                    next.push(makeBody(g, i, n, !reduced, now))
+                }
+            }
+            bodies = next
+            disturb()
+        }
+
+        // Read where the water is without moving it. A new grid knows nothing
+        // until this has run, and the digits take their buoyancy and drag from
+        // it first thing in the next step: without it a digit in a frame being
+        // resized finds no water at all, and falls straight through it.
+        const readWater = () => {
+            if (!tank) return
+            tank.setObstacles(bodies, pad)
+            tank.transferVelocities(true, 0)
+            tank.updateParticleDensity()
+        }
+
+        const ensureTank = () => {
+            const c = live.current.cfg
+            const lv = level()
+            const cells = clamp(num(c.adv.cells, DEFAULT_ADVANCED.cells), 24, 96)
+            const key = `${lv}|${cells}`
+            const resized = !!tank && (Math.abs(tank.Wm - Wm) > 1e-6 || Math.abs(tank.Hm - Hm) > 1e-6)
+            // before the water has moved at all (Framer lays a frame out at its
+            // intrinsic size, then resizes it), a resize just refills it
+            if (key === tankKey && tank && (simulated || !resized)) {
+                // a resize: the water stretches with the frame, level kept
+                if (resized) {
+                    const oh = tank.h
+                    const nh = tank.reshape(Wm, Hm, frameDt)
+                    const sx = tank.lastSx
+                    const sy = tank.lastSy
+                    for (const b of bodies) {
+                        const x0 = b.x - oh
+                        const y0 = b.y - oh
+                        // (moved, not kicked: the water's slosh carries them)
+                        b.x = nh + x0 * sx
+                        b.y = nh + y0 * sy
+                    }
+                    for (const f of fish) {
+                        f.x = nh + (f.x - oh) * sx
+                        f.y = nh + (f.y - oh) * sy
+                        f.yT = nh + (f.yT - oh) * sy
+                    }
+                    readWater()
+                    densDirty = true
+                    disturb()
+                }
+                return
+            }
+            const old = tank
+            // the drawn surface stands proud of the particles (the density is
+            // cut a kernel radius out) and the digits and the solver's drift
+            // correction lift it further: seeded at 88.5% of the depth, still
+            // water settles at the Water Level asked for (measured: 0.62 H)
+            tank = new Tank(Wm, Hm, lv * SEED_K, SIM_S / cells, P_MAX * simScale)
+            dt_.fresh = true
+            tankKey = key
+            densDirty = true
+            disturb()
+            calmFor = 0
+            readWater()
+            // carry the digits over, scaled with the frame
+            if (old) {
+                for (const b of bodies) {
+                    b.x = tank.h + ((b.x - old.h) / old.Wm) * Wm
+                    b.y = tank.h + ((b.y - old.h) / old.Hm) * Hm
+                }
+            }
+        }
+
+        // ------------------------------------------------------ life
+        const ensureLife = () => {
+            const c = live.current.cfg
+            const nf = Math.round(clamp(num(c.lf.fish, DEFAULT_LIFE.fish), 0, 16))
+            const nc = Math.round(clamp(num(c.lf.crabs, DEFAULT_LIFE.crabs), 0, 6))
+            const nk = Math.round(clamp(num(c.lf.kelp, DEFAULT_LIFE.kelp), 0, 12))
+            const key = `${nf}|${nc}|${nk}`
+            if (key === lifeKey || !tank) return
+            lifeKey = key
+            const th = tank.h
+            const rnd = mulberry(4041)
+            const prevFish = fish
+            fish = []
+            for (let i = 0; i < nf; i++) {
+                const old = prevFish[i]
+                const L = (0.045 + 0.022 * rnd()) * SIM_S
+                const lv0 = 1 - level()
+                const yf = lv0 + (FISH_Y0 + (FISH_Y1 - FISH_Y0) * rnd()) * (1 - lv0)
+                const f: Fish = old || {
+                    x: th + (0.08 + 0.84 * rnd()) * Wm,
+                    y: th + (1 - yf) * Hm,
+                    dir: rnd() < 0.5 ? -1 : 1,
+                    face: 1,
+                    speed: (0.05 + 0.05 * rnd()) * SIM_S,
+                    L,
+                    col: FISH_COLS[i % FISH_COLS.length],
+                    yT: th + (1 - yf) * Hm,
+                    phase: rnd() * 6.28,
+                    turn: 3 + 6 * rnd(),
+                    vx: 0,
+                    vy: 0,
+                }
+                if (!old) f.face = f.dir
+                fish.push(f)
+            }
+            crabs = []
+            for (let i = 0; i < nc; i++)
+                crabs.push({
+                    x: CRAB_X[i % CRAB_X.length],
+                    dir: rnd() < 0.5 ? -1 : 1,
+                    walk: 0,
+                    timer: 1 + 3 * rnd(),
+                    phase: rnd() * 6.28,
+                    size: (0.068 + 0.012 * rnd()) * SIM_S,
+                    col: [0.94 + 0.05 * rnd(), 0.5 + 0.08 * rnd(), 0.28],
+                })
+            kelp = []
+            for (let i = 0; i < nk; i++)
+                kelp.push({
+                    x: KELP_X[i % KELP_X.length],
+                    H: KELP_H[i % KELP_H.length] * SIM_S,
+                    phase: rnd() * 6.28,
+                    bend: 0,
+                    bendV: 0,
+                    col: [0.3 + 0.06 * rnd(), 0.58 + 0.06 * rnd(), 0.4 + 0.05 * rnd()],
+                    seed: rnd(),
+                })
+        }
+
+        // ------------------------------------------------------ pointer
+        const ptr = {
+            id: -1,
+            mode: 0, // 0 none, 1 grab, 2 stir
+            cx: 0,
+            cy: 0,
+            down: false,
+            moved: false,
+            body: -1,
+            x: 0,
+            y: 0,
+            px: 0,
+            py: 0,
+            vx: 0,
+            vy: 0,
+        }
+        const pad: Pad = { on: false, solid: true, x: 0, y: 0, r: STIR_R * SIM_S, vx: 0, vy: 0 }
+        const onDown = (e: PointerEvent) => {
+            if (ptr.id !== -1) return
+            if (e.pointerType === "mouse" && e.button !== 0) return
+            const c = live.current.cfg
+            if (!c.ia.grab && !c.ia.stir) return
+            ptr.id = e.pointerId
+            ptr.cx = e.clientX
+            ptr.cy = e.clientY
+            ptr.down = true
+            ptr.moved = true
+            idleRate = false
+            try {
+                root.setPointerCapture(e.pointerId)
+            } catch {
+                // capture is best effort
+            }
+            if (e.pointerType === "mouse") e.preventDefault()
+            wake()
+        }
+        const onMove = (e: PointerEvent) => {
+            if (e.pointerId !== ptr.id) return
+            if (e.clientX === ptr.cx && e.clientY === ptr.cy) return
+            ptr.cx = e.clientX
+            ptr.cy = e.clientY
+            ptr.moved = true
+            if (e.pointerType === "mouse" && e.buttons === 0) end()
+            wake()
+        }
+        const end = () => {
+            const hb = ptr.mode === 1 ? bodies[ptr.body] : undefined
+            if (hb) {
+                hb.held = false
+                hb.hx = NaN
+                // tossed with the hand's own velocity
+                const sp = Math.hypot(ptr.vx, ptr.vy)
+                const cap = sp > 9 ? 9 / sp : 1
+                hb.vx = ptr.vx * cap
+                hb.vy = ptr.vy * cap
+            }
+            ptr.mode = 0
+            ptr.id = -1
+            ptr.body = -1
+            ptr.down = false
+            pad.on = false
+            root.style.cursor = ""
+            wake()
+        }
+        const onUp = (e: PointerEvent) => {
+            if (e.pointerId === ptr.id) end()
+        }
+        const onLostCapture = (e: PointerEvent) => {
+            if (e.pointerId === ptr.id) end()
+        }
+        const onDrag = (e: Event) => {
+            if (ptr.id !== -1) e.preventDefault()
+        }
+        root.addEventListener("pointerdown", onDown)
+        root.addEventListener("pointermove", onMove)
+        root.addEventListener("pointerup", onUp)
+        root.addEventListener("pointercancel", onUp)
+        root.addEventListener("lostpointercapture", onLostCapture)
+        root.addEventListener("dragstart", onDrag)
+        root.addEventListener("selectstart", onDrag)
+
+        // ------------------------------------------------------ window motion
+        // The tank is the window: its motion on screen is what sloshes it.
+        const mo = { x: NaN, y: NaN, vx: 0, vy: 0, fx: 0, fy: 0, ax: 0, ay: 0 }
+        const onScroll = () => {
+            view.rectDirty = true
+            if (live.current.cfg.ia.scroll) wake()
+        }
+        window.addEventListener("scroll", onScroll, { passive: true, capture: true })
+        // phones: the device's own acceleration, where the browser gives it
+        // without asking (Android)
+        const acc = { x: 0, y: 0, t: 0 }
+        const onMotion = (e: DeviceMotionEvent) => {
+            const a = e.acceleration
+            if (!a || a.x == null || a.y == null) return
+            acc.x = a.x
+            acc.y = a.y
+            acc.t = performance.now()
+            if (Math.abs(a.x) + Math.abs(a.y) > 0.8) wake()
+        }
+        window.addEventListener("devicemotion", onMotion)
+        // while everything sleeps, a slow poll notices the window moving
+        let idlePoll = 0
+        const pollIdle = () => {
+            if (running) return
+            const sx = window.screenX
+            const sy = window.screenY
+            if (sx !== mo.x || sy !== mo.y) wake()
+        }
+
+        // ------------------------------------------------------ the sky
+        // Behind the tank, so Placement leaves it where it is, and on its own
+        // small context. Its tile compiles off the main thread where the browser
+        // can, then bakes a strip a frame; the gradient shows from the first
+        // frame it can draw, and the clouds fade in over it. Should the context
+        // fail, the canvas stays transparent and the Background shows.
+        const skyEl = skyRef.current
+        const skyOpts: WebGLContextAttributes = {
+            alpha: false,
+            antialias: false,
+            depth: false,
+            stencil: false,
+            powerPreference: "low-power",
+            preserveDrawingBuffer: false,
+        }
+        let sg = skyEl ? skyEl.getContext("webgl2", skyOpts) : null
+        // -1 none, 0 compiling, 1 density strips, 2 light strips, 3 ready
+        let skyStage = -1
+        let skyStrip = 0
+        let skyPar: { COMPLETION_STATUS_KHR: number } | null = null
+        let skyProgs: WebGLProgram[] = []
+        let skyU: Record<string, WebGLUniformLocation | null> = {}
+        let skyVao: WebGLVertexArrayObject | null = null
+        const skyTex: (WebGLTexture | null)[] = [null, null]
+        const skyFbo: (WebGLFramebuffer | null)[] = [null, null]
+        let skyW = 1
+        let skyH = 1
+        let skyLast = 0
+        let skyCfg: unknown = null
+        let skySized = ""
+        let skyColors = ""
+        let cloudFade = 0
+        // tile offsets of the three sheets, and the billow's two clocks. Kept as
+        // positions, not as time × speed, so a change of Speed or Direction
+        // carries on from where the clouds are.
+        const drift = { nx: 0.34, ny: 0.31, fx: 0.57, fy: 0.41, wx: 0.3, wy: 0.2, flow: 0, grow: 0 }
+        const skyTop: V3 = [0, 0, 0]
+        const skyLow: V3 = [0, 0, 0]
+        const skyCloud: V3 = [0, 0, 0]
+        const skyShade: V3 = [0, 0, 0]
+
+        const buildSky = () => {
+            const g = sg
+            if (!g) return
+            skyPar = g.getExtension("KHR_parallel_shader_compile") as { COMPLETION_STATUS_KHR: number } | null
+            skyProgs = [SKY_FS, CLOUD_FS, CLOUD_LIGHT_FS].map((fsSrc) => {
+                const p = g.createProgram()!
+                for (const [type, src] of [
+                    [g.VERTEX_SHADER, TRI_VS],
+                    [g.FRAGMENT_SHADER, fsSrc],
+                ] as [number, string][]) {
+                    const sh = g.createShader(type)!
+                    g.shaderSource(sh, src)
+                    g.compileShader(sh)
+                    g.attachShader(p, sh)
+                    g.deleteShader(sh)
+                }
+                g.linkProgram(p)
+                return p
+            })
+            skyVao = g.createVertexArray()
+            skyStage = 0
+            skyStrip = 0
+            skyColors = ""
+            skySized = ""
+            skyCfg = null
+        }
+        // the compile finished: the tile's two textures, and the uniforms' places
+        const startBake = (g: WebGL2RenderingContext) => {
+            for (const p of skyProgs)
+                if (!g.getProgramParameter(p, g.LINK_STATUS)) {
+                    console.warn("TurquoiseCay:", g.getProgramInfoLog(p))
+                    skyStage = -1
+                    return
+                }
+            skyU = {}
+            for (const n of ["uTile", "uRes", "uS", "uTop", "uLow", "uLine", "uCloud", "uShade", "uDrift", "uWisp", "uKeep", "uSize", "uBillow", "uGrow"])
+                skyU[n] = g.getUniformLocation(skyProgs[0], n)
+            for (let i = 0; i < 2; i++) {
+                const t = g.createTexture()
+                g.bindTexture(g.TEXTURE_2D, t)
+                g.texStorage2D(g.TEXTURE_2D, i === 0 ? 1 : Math.floor(Math.log2(TILE_W)) + 1, g.RGBA8, TILE_W, TILE_H)
+                g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, i === 0 ? g.LINEAR : g.LINEAR_MIPMAP_LINEAR)
+                g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, g.LINEAR)
+                g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_S, g.REPEAT)
+                g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_T, g.REPEAT)
+                const f = g.createFramebuffer()
+                g.bindFramebuffer(g.FRAMEBUFFER, f)
+                g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.TEXTURE_2D, t, 0)
+                skyTex[i] = t
+                skyFbo[i] = f
+            }
+            g.bindFramebuffer(g.FRAMEBUFFER, null)
+            skyStage = 1
+            skyStrip = 0
+        }
+        // one strip of the density, then of the light; then the tile's mips
+        const bakeStrip = (g: WebGL2RenderingContext) => {
+            const pass = skyStage - 1
+            const pr = skyProgs[skyStage]
+            g.useProgram(pr)
+            g.bindFramebuffer(g.FRAMEBUFFER, skyFbo[pass])
+            g.viewport(0, 0, TILE_W, TILE_H)
+            g.uniform2f(g.getUniformLocation(pr, "uTile"), TILE_W, TILE_H)
+            if (pass === 1) {
+                const sa = (CLOUD_SUN_ANGLE * Math.PI) / 180
+                g.bindTexture(g.TEXTURE_2D, skyTex[0])
+                g.uniform1i(g.getUniformLocation(pr, "uD"), 0)
+                g.uniform2f(g.getUniformLocation(pr, "uSun"), (Math.cos(sa) * CLOUD_SUN_STEP) / CLOUD_TILE, Math.sin(sa) * CLOUD_SUN_STEP)
+            }
+            const y0 = Math.floor((skyStrip * TILE_H) / TILE_STRIPS)
+            const y1 = Math.floor(((skyStrip + 1) * TILE_H) / TILE_STRIPS)
+            g.enable(g.SCISSOR_TEST)
+            g.scissor(0, y0, TILE_W, y1 - y0)
+            g.bindVertexArray(skyVao)
+            g.drawArrays(g.TRIANGLES, 0, 3)
+            g.disable(g.SCISSOR_TEST)
+            g.bindFramebuffer(g.FRAMEBUFFER, null)
+            if (++skyStrip < TILE_STRIPS) return
+            skyStrip = 0
+            skyStage++
+            if (skyStage === 3) {
+                g.bindTexture(g.TEXTURE_2D, skyTex[1])
+                g.generateMipmap(g.TEXTURE_2D)
+                g.deleteProgram(skyProgs[1])
+                g.deleteProgram(skyProgs[2])
+            }
+        }
+        const cloudsFlow = (lc: Clouds) => !!lc.show && num(lc.amount, DEFAULT_CLOUDS.amount) > 0 && (num(lc.speed, DEFAULT_CLOUDS.speed) > 0 || num(lc.billow, DEFAULT_CLOUDS.billow) > 0)
+        // the clouds are still coming or going: the sky needs another frame
+        const skyBusy = () => {
+            if (!sg || skyStage < 0) return false
+            const on = live.current.cfg.cl.show ? 1 : 0
+            return skyStage < 3 || (cloudFade !== on && !reduced)
+        }
+        // Run on every paced frame, including those the settled water skips, so
+        // the clouds hold a steady 60 while still water draws at 30.
+        const drawSky = (now: number) => {
+            const g = sg
+            if (!g || g.isContextLost() || skyStage < 0 || !skyEl) return
+            const c = live.current.cfg
+            const dt = skyLast ? Math.min(0.1, (now - skyLast) / 1000) : 0
+            skyLast = now
+            if (skyStage === 0) {
+                if (skyPar && !skyProgs.every((p) => g.getProgramParameter(p, skyPar!.COMPLETION_STATUS_KHR))) return
+                startBake(g)
+                if (skyStage < 0) return
+            }
+            if (skyStage < 3) bakeStrip(g)
+            const lc = c.cl
+            const on = lc.show ? 1 : 0
+            const fadeWas = cloudFade
+            if (skyStage === 3) cloudFade = reduced ? on : on > cloudFade ? Math.min(on, cloudFade + dt / CLOUD_FADE) : Math.max(on, cloudFade - dt / CLOUD_FADE)
+            const rate = reduced ? 0 : clamp(num(c.speed, DEFAULTS.speed), 0, 10) / 5
+            const billow = clamp(num(lc.billow, DEFAULT_CLOUDS.billow), 0, 10) / 5
+            const sp = clamp(num(lc.speed, DEFAULT_CLOUDS.speed), 0, 10) / 5
+            // squared: 5 is a drift across the sky, 10 a stiff breeze, 1 all but still
+            const sv = sp * sp * rate
+            const moving = skyStage === 3 && rate > 0 && cloudsFlow(lc)
+            const key = `${skyW}|${skyH}`
+            if (!moving && c === skyCfg && key === skySized && fadeWas === cloudFade && skyStage === 3) return
+            const sizeK = clamp(num(lc.size, DEFAULT_CLOUDS.size), 20, 300) / 100
+            if (dt > 0 && moving) {
+                // into tile units, the tile as many times wider than it is tall
+                // as CLOUD_TILE; on screen right is +x, down is +y
+                const a = (num(lc.direction, DEFAULT_CLOUDS.direction) * Math.PI) / 180
+                const cs = Math.cos(a)
+                const sn = Math.sin(a) * CLOUD_TILE
+                const kt = (REF_ASPECT * sv * dt) / (CLOUD_TILE * sizeK)
+                drift.nx = (drift.nx - (cs * kt) / CLOUD_NEAR_T + 1) % 1
+                drift.ny = (drift.ny + (sn * kt) / CLOUD_NEAR_T + 1) % 1
+                drift.fx = (drift.fx - (2 * cs * kt) / CLOUD_LOW_T + 1) % 1
+                drift.fy = (drift.fy + (2 * sn * kt) / CLOUD_LOW_T + 1) % 1
+                drift.wx = (drift.wx - (0.625 * cs * kt) / CLOUD_FAR_T + 1) % 1
+                drift.wy = (drift.wy + (0.625 * sn * kt) / CLOUD_FAR_T + 1) % 1
+                drift.flow = (drift.flow + (dt * rate) / CLOUD_BILLOW_T) % 1
+                drift.grow = (drift.grow + dt * rate * CLOUD_GROW_W) % (2 * Math.PI)
+            }
+            if (skyEl.width !== skyW || skyEl.height !== skyH) {
+                skyEl.width = skyW
+                skyEl.height = skyH
+            }
+            g.viewport(0, 0, skyW, skyH)
+            g.useProgram(skyProgs[0])
+            g.bindVertexArray(skyVao)
+            g.bindTexture(g.TEXTURE_2D, skyTex[1])
+            if (c !== skyCfg || key !== skySized) {
+                skyCfg = c
+                skySized = key
+                const colors = `${c.background}|${lc.color}|${lc.shade}`
+                if (colors !== skyColors) {
+                    skyColors = colors
+                    const t = resolveRGB(root, c.background)
+                    const ccl = resolveRGB(root, lc.color)
+                    const csh = resolveRGB(root, lc.shade)
+                    for (let i = 0; i < 3; i++) {
+                        skyTop[i] = t[i] / 255
+                        skyCloud[i] = ccl[i] / 255
+                        skyShade[i] = csh[i] / 255
+                    }
+                    // the waterline's paler blue, as a share of the way to haze
+                    skyLow[0] = (t[0] + (150 - t[0]) * 0.55) / 255
+                    skyLow[1] = (t[1] + (192 - t[1]) * 0.55) / 255
+                    skyLow[2] = (t[2] + (222 - t[2]) * 0.5) / 255
+                }
+                g.uniform1i(skyU.uTile, 0)
+                g.uniform2f(skyU.uRes, skyW, skyH)
+                g.uniform1f(skyU.uS, Math.min(skyH, skyW / REF_ASPECT))
+                g.uniform3f(skyU.uTop, skyTop[0], skyTop[1], skyTop[2])
+                g.uniform3f(skyU.uLow, skyLow[0], skyLow[1], skyLow[2])
+                g.uniform1f(skyU.uLine, 1 - level())
+                g.uniform3f(skyU.uCloud, skyCloud[0], skyCloud[1], skyCloud[2])
+                g.uniform3f(skyU.uShade, skyShade[0], skyShade[1], skyShade[2])
+                g.uniform1f(skyU.uSize, 1 / (CLOUD_TILE * sizeK))
+            }
+            // Amount moves the cut through the density
+            const amount = clamp(num(lc.amount, DEFAULT_CLOUDS.amount), 0, 10)
+            const soft = 0.006 + 0.012 * clamp(num(lc.softness, DEFAULT_CLOUDS.softness), 0, 10)
+            g.uniform4f(skyU.uKeep, 0.74 - 0.048 * amount, soft, clamp(num(lc.wisps, DEFAULT_CLOUDS.wisps), 0, 10) * 0.11, skyStage === 3 && amount > 0 ? cloudFade : 0)
+            g.uniform4f(skyU.uDrift, drift.nx, drift.ny, drift.fx, drift.fy)
+            g.uniform2f(skyU.uWisp, drift.wx, drift.wy)
+            const ph = drift.flow
+            const ph2 = (ph + 0.5) % 1
+            g.uniform4f(skyU.uBillow, ph - 0.5, ph2 - 0.5, Math.abs(2 * ph - 1), 0.008 * billow)
+            g.uniform2f(skyU.uGrow, drift.grow, 0.018 * billow)
+            g.drawArrays(g.TRIANGLES, 0, 3)
+            if (skyEl.style.opacity !== "1") skyEl.style.opacity = "1"
+        }
+        const onSkyLost = (e: Event) => {
+            e.preventDefault()
+            skyStage = -1
+        }
+        const onSkyRestored = () => {
+            sg = skyEl ? skyEl.getContext("webgl2", skyOpts) : null
+            buildSky()
+            wake()
+        }
+        skyEl?.addEventListener("webglcontextlost", onSkyLost)
+        skyEl?.addEventListener("webglcontextrestored", onSkyRestored)
+        buildSky()
+
+        // ------------------------------------------------------ colours
+        let colorKey = ""
+        const top: V3 = [0, 0, 0]
+        const updateColors = () => {
+            const c = live.current.cfg
+            if (c.waterColor === colorKey) return
+            colorKey = c.waterColor
+            const t = resolveRGB(root, c.waterColor)
+            for (let i = 0; i < 3; i++) top[i] = t[i] / 255
+        }
+
+        // ------------------------------------------------------ loop
+        let raf = 0
+        let running = false
+        let visible = true
+        let pageVisible = !document.hidden
+        let last = 0
+        let lastRaf = 0
+        let tickCount = 0
+        let divisor = 1
+        let drawn = 0
+        let quality = 1
+        let slow = 0
+        let fast = 0
+        let raiseLocked = false
+        let lastRaise = -1e9
+        let lastPw = 0
+        let lastPh = 0
+        let lastCfg: unknown = null
+        const gaps = new Float32Array(15)
+        let gapN = 0
+        const lates = new Float32Array(9)
+        let lateN = 0
+        const medTmp = new Float32Array(16)
+        const median = (a: Float32Array, n: number) => {
+            const m = Math.min(n, a.length)
+            for (let i = 0; i < m; i++) medTmp[i] = a[i]
+            for (let i = 1; i < m; i++) {
+                const v = medTmp[i]
+                let j = i - 1
+                while (j >= 0 && medTmp[j] > v) {
+                    medTmp[j + 1] = medTmp[j]
+                    j--
+                }
+                medTmp[j + 1] = v
+            }
+            return medTmp[m >> 1]
+        }
+
+        function wake() {
+            if (running || !visible || !pageVisible || lost) return
+            running = true
+            last = 0
+            lastRaf = 0
+            gapN = 0
+            raf = requestAnimationFrame(tick)
+        }
+        wakeRef.current = wake
+        const io = new IntersectionObserver((es) => {
+            visible = es[0].isIntersecting
+            view.rectDirty = true
+            if (visible) wake()
+        })
+        io.observe(root)
+        const onVis = () => {
+            pageVisible = !document.hidden
+            if (pageVisible) wake()
+        }
+        document.addEventListener("visibilitychange", onVis)
+        idlePoll = window.setInterval(pollIdle, 120)
+
+        const onLost = (e: Event) => {
+            e.preventDefault()
+            lost = true
+            running = false
+            cancelAnimationFrame(raf)
+        }
+        const onRestored = () => {
+            gl = canvas.getContext("webgl2", glOpts)
+            if (!gl) return
+            lost = false
+            build()
+            densDirty = true
+            wake()
+        }
+        canvas.addEventListener("webglcontextlost", onLost)
+        canvas.addEventListener("webglcontextrestored", onRestored)
+
+        // fonts: rebuild the glyphs once the face has loaded
+        let fontAsked = false
+        const loadFont = () => {
+            const f = document.fonts
+            if (!f || !f.load) return
+            void f
+                .load(`${DIGIT_WEIGHT} ${GLYPH_PX}px ${SANS}`, "0123456789")
+                .then(() => {
+                    fontsReady++
+                    wake()
+                })
+                .catch(() => {})
+        }
+
+        const tick = (now: number) => {
+            raf = 0
+            if (!running) return
+            if (!visible || !pageVisible) {
+                running = false
+                return
+            }
+            // Pace by whole vsyncs so 120/144 Hz panels draw a steady 60 fps.
+            if (lastRaf) {
+                gaps[gapN % gaps.length] = now - lastRaf
+                gapN++
+            }
+            lastRaf = now
+            tickCount++
+            const period = gapN >= 5 ? median(gaps, gapN) : 16.7
+            const ratio = 16.7 / Math.max(period, 1)
+            if (ratio < divisor - 0.1 || ratio >= divisor + 1.1) divisor = Math.max(1, Math.floor(ratio + 0.1))
+            if (tickCount % divisor !== 0) {
+                raf = requestAnimationFrame(tick)
+                return
+            }
+            if (idleRate && tickCount % (divisor * 2) !== 0) {
+                drawSky(now)
+                raf = requestAnimationFrame(tick)
+                return
+            }
+            const keep = frame(now)
+            if (keep) raf = requestAnimationFrame(tick)
+            else running = false
+        }
+
+        // ------------------------------------------------------ simulation
+        const stepBodies = (dt: number, gy: number, holdX: number, holdY: number, ax = 0, ay = 0) => {
+            if (!tank) return
+            const c = live.current.cfg
+            const kr = clamp(num(c.adv.righting, DEFAULT_ADVANCED.righting), 0, 40)
+            for (const b of bodies) {
+                if (!b.released) continue
+                const g = b.g
+                const ca = Math.cos(b.a)
+                const sa = Math.sin(b.a)
+                let Fx = b.held ? 0 : b.m * ax
+                let Fy = -b.m * gy + (b.held ? 0 : b.m * ay)
+                let T = 0
+                let ws = 0
+                const kd = DRAG * density() * g.area
+                for (let k = 0; k < g.n; k++) {
+                    const rx = ca * g.sx[k] - sa * g.sy[k]
+                    const ry = sa * g.sx[k] + ca * g.sy[k]
+                    tank.probe(b.x + rx, b.y + ry, probeOut)
+                    const w = probeOut[0] < 0 ? b.wetFrac : probeOut[0]
+                    b.wet[k] = w
+                    if (w <= 0.001) continue
+                    ws += w
+                    const fb = gy * g.area * w
+                    Fy += fb
+                    T += rx * fb
+                    const pvx = b.vx - b.w * ry
+                    const pvy = b.vy + b.w * rx
+                    const rvx = probeOut[1] - pvx
+                    const rvy = probeOut[2] - pvy
+                    // relaxation rate per unit mass, kept below 1/dt so a hard
+                    // landing can't overshoot into reverse
+                    const rate = Math.min(0.85 / dt, w * (DRAG + DRAG_Q * Math.hypot(rvx, rvy)))
+                    const q = kd * (rate / DRAG)
+                    const fdx = q * rvx
+                    const fdy = q * rvy
+                    Fx += fdx
+                    Fy += fdy
+                    T += rx * fdy - ry * fdx
+                }
+                const wf = g.n ? ws / g.n : 0
+                for (let k = 0; k < g.cn; k++) {
+                    const rx = ca * g.csx[k] - sa * g.csy[k]
+                    const ry = sa * g.csx[k] + ca * g.csy[k]
+                    tank.probe(b.x + rx, b.y + ry, probeOut)
+                    b.cwet[k] = probeOut[0] < 0 ? wf : probeOut[0]
+                }
+                b.wetFrac = wf
+                // a gentle keel back toward upright, in the water only
+                let da = b.a
+                da -= Math.round(da / (2 * Math.PI)) * 2 * Math.PI
+                // sin alone has no pull at all upside down (180°), where a digit
+                // tumbled by a slosh would stay; past 90° it gets an extra push
+                T -= kr * b.I * wf * (Math.sin(da) + 0.6 * Math.sign(da) * Math.max(0, -Math.cos(da)))
+                // water resists turning
+                T -= 6 * b.I * wf * b.w
+                if (b.held) {
+                    // carried: the grab point goes straight for the cursor
+                    // (no spring, so nothing for the water's knocks to set
+                    // ringing), the digit settling gently toward upright
+                    const gxw = b.x + ca * b.gx - sa * b.gy
+                    const gyw = b.y + sa * b.gx + ca * b.gy
+                    const rx = gxw - b.x
+                    const ry = gyw - b.y
+                    // the cursor smoothed first (pointer events land unevenly
+                    // between frames), then approached exactly: two short lags
+                    // in series, ≈60 ms in all
+                    const ks = 1 - Math.exp(-dt / HOLD_TAU)
+                    if (!Number.isFinite(b.hx)) {
+                        b.hx = gxw
+                        b.hy = gyw
+                    }
+                    b.hx += (holdX - b.hx) * ks
+                    b.hy += (holdY - b.hy) * ks
+                    const kf = dt > 0 ? ks / dt : 0
+                    const tvx = (b.hx - gxw) * kf
+                    const tvy = (b.hy - gyw) * kf
+                    b.w = b.w * Math.exp(-10 * dt) - Math.sin(da) * 1.2 * dt
+                    b.vx = tvx + b.w * ry
+                    b.vy = tvy - b.w * rx
+                    b.x += b.vx * dt
+                    b.y += b.vy * dt
+                    b.a += b.w * dt
+                    bodyWalls(b)
+                    continue
+                }
+                b.vx += (Fx / b.m) * dt
+                b.vy += (Fy / b.m) * dt
+                b.w += (T / b.I) * dt
+                b.w = clamp(b.w, -30, 30)
+                b.x += b.vx * dt
+                b.y += b.vy * dt
+                b.a += b.w * dt
+                bodyWalls(b)
+            }
+        }
+
+        const bodyWalls = (b: Body) => {
+            if (!tank) return
+            const g = b.g
+            const ca = Math.cos(b.a)
+            const sa = Math.sin(b.a)
+            const minX = tank.h
+            const maxX = tank.h + Wm
+            const minY = tank.h
+            const maxY = tank.h + Hm
+            if (b.entering && b.y + g.rad < maxY) b.entering = false
+            for (let wall = 0; wall < 4; wall++) {
+                if (wall === 3 && b.entering) continue
+                let best = 0
+                let bx = 0
+                let by = 0
+                for (let k = 0; k < g.n; k++) {
+                    if (!g.edge[k]) continue
+                    const rx = ca * g.sx[k] - sa * g.sy[k]
+                    const ry = sa * g.sx[k] + ca * g.sy[k]
+                    const px = b.x + rx
+                    const py = b.y + ry
+                    const pen = wall === 0 ? minX - px : wall === 1 ? px - maxX : wall === 2 ? minY - py : py - maxY
+                    if (pen > best) {
+                        best = pen
+                        bx = rx
+                        by = ry
+                    }
+                }
+                if (best <= 0) continue
+                const nx = wall === 0 ? 1 : wall === 1 ? -1 : 0
+                const ny = wall === 2 ? 1 : wall === 3 ? -1 : 0
+                b.x += nx * best
+                b.y += ny * best
+                const vx = b.vx - b.w * by
+                const vy = b.vy + b.w * bx
+                const vn = vx * nx + vy * ny
+                if (vn >= 0) continue
+                const rn = bx * ny - by * nx
+                const kn = 1 / b.m + (rn * rn) / b.I
+                const j = (-(1 + REST_E) * vn) / kn
+                b.vx += (j * nx) / b.m
+                b.vy += (j * ny) / b.m
+                b.w += (rn * j) / b.I
+                // friction along the wall
+                const tx = -ny
+                const ty = nx
+                const vt = (b.vx - b.w * by) * tx + (b.vy + b.w * bx) * ty
+                const rt = bx * ty - by * tx
+                const kt = 1 / b.m + (rt * rt) / b.I
+                const jt = clamp(-vt / kt, -FRICTION * j, FRICTION * j)
+                b.vx += (jt * tx) / b.m
+                b.vy += (jt * ty) / b.m
+                b.w += (rt * jt) / b.I
+            }
+        }
+
+        const simulate = (dt: number, holdX: number, holdY: number, damp: number) => {
+            if (!tank) return
+            const c = live.current.cfg
+            const gy = gravity()
+            const flip = clamp(num(c.adv.flipRatio, DEFAULT_ADVANCED.flipRatio), 0, 1)
+            // device acceleration (phones), as a pull on everything
+            const accOn = performance.now() - acc.t < 300
+            const shakeK = clamp(num(c.ia.shake, DEFAULT_INTERACTION.shake), 0, 10) / 5
+            const ax = accOn ? -acc.x * 0.6 * shakeK : 0
+            const ay = accOn ? -acc.y * 0.6 * shakeK : 0
+            simulated = true
+            tank.integrateParticles(dt, ax, -gy + ay, damp)
+            stepBodies(dt, gy, holdX, holdY, ax, ay)
+            for (const b of bodies) {
+                b.vx *= damp
+                b.vy *= damp
+                b.w *= damp
+            }
+            tank.pushParticlesApart(numParticleIters)
+            tank.handleParticleCollisions(bodies, pad)
+            tank.setObstacles(bodies, pad)
+            tank.transferVelocities(true, flip)
+            tank.updateParticleDensity()
+            tank.solveIncompressibility(simTier > 0 ? 24 : numPressureIters, dt, overRelaxation)
+            tank.transferVelocities(false, flip)
+        }
+
+        // ------------------------------------------------------ life update
+        const stepLife = (dt: number) => {
+            if (!tank) return
+            const th = tank.h
+            // fish swim their depth band, turn at the walls, ride the flow,
+            // and look for water if it has left them
+            for (const f of fish) {
+                tank.flowAt(f.x, f.y, flowOut)
+                const wet = flowOut[2]
+                f.turn -= dt
+                const margin = 0.06 * SIM_S + f.L
+                if ((f.dir > 0 && f.x > th + Wm - margin) || (f.dir < 0 && f.x < th + margin) || f.turn < 0) {
+                    f.dir = f.x > th + Wm - margin ? -1 : f.x < th + margin ? 1 : -f.dir
+                    f.turn = 4 + 7 * ((f.phase * 7.3) % 1)
+                    const lv0 = 1 - level()
+                    f.yT = th + (1 - (lv0 + (FISH_Y0 + (FISH_Y1 - FISH_Y0) * ((f.phase * 3.7 + f.x) % 1)) * (1 - lv0))) * Hm
+                }
+                f.face += (f.dir - f.face) * Math.min(1, dt * 3.2)
+                f.phase += dt * (5 + 3 * Math.abs(f.face))
+                let tvx = f.dir * f.speed * Math.abs(f.face)
+                let tvy = (f.yT - f.y) * 0.5 + Math.sin(f.phase * 0.21) * 0.02 * SIM_S
+                if (wet < 0.45) {
+                    // out of the water: swim down and toward its middle
+                    tank.flowAt(f.x, f.y - 0.12 * SIM_S, flowOut)
+                    tvy = -0.35 * SIM_S
+                    tvx += (th + Wm / 2 - f.x) * 0.2
+                } else {
+                    tank.flowAt(f.x, f.y + 0.05 * SIM_S, flowOut)
+                    if (flowOut[2] < 0.5) tvy = Math.min(tvy, -0.05 * SIM_S)
+                    tank.flowAt(f.x, f.y, flowOut)
+                    tvx += flowOut[0] * 0.85
+                    tvy += flowOut[1] * 0.85
+                }
+                const k = Math.min(1, dt * 2.5)
+                f.vx += (tvx - f.vx) * k
+                f.vy += (tvy - f.vy) * k
+                f.x = clamp(f.x + f.vx * dt, th + f.L * 0.5, th + Wm - f.L * 0.5)
+                const floor = th + (1 - sandTop((f.x - th) / Wm)) * Hm + f.L * 0.35
+                f.y = clamp(f.y + f.vy * dt, floor, th + Hm - f.L * 0.3)
+            }
+            for (const cb of crabs) {
+                cb.timer -= dt
+                if (cb.timer < 0) {
+                    if (cb.walk > 0) {
+                        cb.walk = 0
+                        cb.timer = 2 + 4 * ((cb.phase * 5.1) % 1)
+                    } else {
+                        cb.walk = 1
+                        cb.dir = cb.x < 0.15 ? 1 : cb.x > 0.85 ? -1 : cb.phase % 2 < 1 ? 1 : -1
+                        cb.timer = 0.6 + 1.4 * ((cb.phase * 2.3) % 1)
+                    }
+                }
+                cb.phase += dt * (cb.walk ? 9 : 0.6)
+                if (cb.walk) cb.x = clamp(cb.x + cb.dir * dt * 0.035 * (SIM_S / Wm), 0.08, 0.92)
+            }
+            for (const kp of kelp) {
+                // tip bends with the water moving past it, on a spring
+                const bx = th + kp.x * Wm
+                const by = th + (1 - sandTop(kp.x)) * Hm + kp.H * 0.6
+                tank.flowAt(bx, by, flowOut)
+                const target = clamp(flowOut[0] * 0.9 * flowOut[2], -1.2, 1.2)
+                const om = 4.5
+                kp.bendV += (om * om * (target - kp.bend) - 2 * 0.6 * om * kp.bendV) * dt
+                kp.bend += kp.bendV * dt
+                kp.phase += dt
+            }
+        }
+
+        // ------------------------------------------------------ geometry
+        let partData = new Float32Array(0)
+        let decoData = new Float32Array(0)
+        const digitData = new Float32Array(MAX_DIGITS * 6 * 5)
+        let decoN = 0
+
+        const pushV = (x: number, y: number, u: number, v: number, kind: number, col: V3, p: number) => {
+            if (decoN * 9 + 9 > decoData.length) {
+                const nd = new Float32Array(Math.max(4096, decoData.length * 2))
+                nd.set(decoData)
+                decoData = nd
+            }
+            const o = decoN * 9
+            decoData[o] = x
+            decoData[o + 1] = y
+            decoData[o + 2] = u
+            decoData[o + 3] = v
+            decoData[o + 4] = kind
+            decoData[o + 5] = col[0]
+            decoData[o + 6] = col[1]
+            decoData[o + 7] = col[2]
+            decoData[o + 8] = p
+            decoN++
+        }
+        // a quad from centre, axis vectors
+        const quad = (cx: number, cy: number, axx: number, axy: number, ayx: number, ayy: number, kind: number, col: V3, p: number) => {
+            const x0 = cx - axx - ayx
+            const y0 = cy - axy - ayy
+            const x1 = cx + axx - ayx
+            const y1 = cy + axy - ayy
+            const x2 = cx + axx + ayx
+            const y2 = cy + axy + ayy
+            const x3 = cx - axx + ayx
+            const y3 = cy - axy + ayy
+            pushV(x0, y0, -1, -1, kind, col, p)
+            pushV(x1, y1, 1, -1, kind, col, p)
+            pushV(x2, y2, 1, 1, kind, col, p)
+            pushV(x0, y0, -1, -1, kind, col, p)
+            pushV(x2, y2, 1, 1, kind, col, p)
+            pushV(x3, y3, -1, 1, kind, col, p)
+        }
+        // a tapered ribbon along points (xs, ys) with half widths ws
+        const rib = new Float64Array(64 * 3)
+        const ribbon = (n: number, col: V3, aa: number) => {
+            for (let i = 0; i < n - 1; i++) {
+                const x0 = rib[i * 3]
+                const y0 = rib[i * 3 + 1]
+                const x1 = rib[(i + 1) * 3]
+                const y1 = rib[(i + 1) * 3 + 1]
+                const w0 = rib[i * 3 + 2] + aa
+                const w1 = rib[(i + 1) * 3 + 2] + aa
+                // normals from the neighbouring segments
+                const tx0 = i > 0 ? x1 - rib[(i - 1) * 3] : x1 - x0
+                const ty0 = i > 0 ? y1 - rib[(i - 1) * 3 + 1] : y1 - y0
+                const tx1 = i < n - 2 ? rib[(i + 2) * 3] - x0 : x1 - x0
+                const ty1 = i < n - 2 ? rib[(i + 2) * 3 + 1] - y0 : y1 - y0
+                const l0 = Math.hypot(tx0, ty0) || 1
+                const l1 = Math.hypot(tx1, ty1) || 1
+                const nx0 = -ty0 / l0
+                const ny0 = tx0 / l0
+                const nx1 = -ty1 / l1
+                const ny1 = tx1 / l1
+                const e0 = w0 > 0 ? (w0 + aa) / w0 : 1
+                const e1 = w1 > 0 ? (w1 + aa) / w1 : 1
+                const v0 = i / (n - 1)
+                const v1 = (i + 1) / (n - 1)
+                pushV(x0 - nx0 * w0, y0 - ny0 * w0, -e0, v0, 0, col, 0)
+                pushV(x0 + nx0 * w0, y0 + ny0 * w0, e0, v0, 0, col, 0)
+                pushV(x1 + nx1 * w1, y1 + ny1 * w1, e1, v1, 0, col, 0)
+                pushV(x0 - nx0 * w0, y0 - ny0 * w0, -e0, v0, 0, col, 0)
+                pushV(x1 + nx1 * w1, y1 + ny1 * w1, e1, v1, 0, col, 0)
+                pushV(x1 - nx1 * w1, y1 - ny1 * w1, -e1, v1, 0, col, 0)
+            }
+        }
+        const leafCol: V3 = [0, 0, 0]
+        const stemPts = new Float64Array(64 * 3)
+        // a glyph quad's corners, raster px, as two triangles
+        const CORNER_X = [0, 1, 1, 0, 1, 0]
+        const CORNER_Y = [0, 0, 1, 0, 1, 1]
+        const buildDeco = (pxPerM: number) => {
+            decoN = 0
+            if (!tank) return
+            const th = tank.h
+            const aa = 0.8 / pxPerM
+            // kelp: a stem, leaves alternating up it
+            for (const kp of kelp) {
+                const bx = th + kp.x * Wm
+                const by = th + (1 - sandTop(kp.x)) * Hm - 0.004 * SIM_S
+                const N = 14
+                const sway = 0.07 * Math.sin(kp.phase * 0.55 + kp.seed * 6) + 0.035 * Math.sin(kp.phase * 1.27 + kp.seed * 11)
+                let x = bx
+                let y = by
+                let ang = (kp.seed - 0.5) * 0.25
+                const seg = kp.H / N
+                const pts = stemPts
+                for (let i = 0; i <= N; i++) {
+                    const t = i / N
+                    rib[i * 3] = x
+                    rib[i * 3 + 1] = y
+                    rib[i * 3 + 2] = (0.0042 - 0.0024 * t) * SIM_S
+                    pts[i * 3] = x
+                    pts[i * 3 + 1] = y
+                    pts[i * 3 + 2] = ang
+                    ang += (sway + kp.bend * 0.55) * (0.6 + 1.6 * t) / N + Math.sin(kp.phase * 0.8 + t * 5 + kp.seed * 9) * 0.012
+                    x += Math.sin(ang) * seg
+                    y += Math.cos(ang) * seg
+                }
+                ribbon(N + 1, kp.col, aa)
+                // leaves
+                for (let i = 3; i < N; i += 1) {
+                    if (i % 3 === 2) continue
+                    const side = i % 2 === 0 ? 1 : -1
+                    const px0 = pts[i * 3]
+                    const py0 = pts[i * 3 + 1]
+                    const a0 = pts[i * 3 + 2]
+                    const t = i / N
+                    const L = (0.034 + 0.02 * Math.sin(t * Math.PI) - 0.01 * t) * SIM_S * (0.7 + 0.5 * kp.seed)
+                    let la = a0 + side * (0.95 - 0.45 * t) + Math.sin(kp.phase * 1.1 + i) * 0.06
+                    let lx = px0
+                    let ly = py0
+                    const M = 5
+                    for (let j = 0; j <= M; j++) {
+                        const s = j / M
+                        rib[j * 3] = lx
+                        rib[j * 3 + 1] = ly
+                        rib[j * 3 + 2] = Math.pow(Math.sin(Math.PI * Math.min(0.97, s * 0.9 + 0.08)), 0.8) * 0.0075 * SIM_S * (0.8 + 0.4 * kp.seed)
+                        la -= side * 0.13
+                        lx += Math.sin(la) * (L / M)
+                        ly += Math.cos(la) * (L / M)
+                    }
+                    leafCol[0] = kp.col[0] * 1.08
+                    leafCol[1] = kp.col[1] * 1.08
+                    leafCol[2] = kp.col[2] * 1.05
+                    ribbon(M + 1, leafCol, aa)
+                }
+            }
+            // crabs on the sand
+            for (const cb of crabs) {
+                const s = cb.size
+                const cx = th + cb.x * Wm
+                const cy = th + (1 - sandTop(cb.x)) * Hm + s * 0.3 + (cb.walk ? Math.abs(Math.sin(cb.phase)) * s * 0.03 : 0)
+                quad(cx, cy, s * 0.5, 0, 0, s * 0.35, 2, cb.col, cb.phase)
+            }
+            // fish
+            for (const f of fish) {
+                const ang = clamp(Math.atan2(f.vy, Math.abs(f.vx) + 0.05), -0.4, 0.4)
+                const ca = Math.cos(ang)
+                const sa = Math.sin(ang)
+                const fx = f.face
+                const hl = f.L * 0.5
+                const hh = f.L * 0.31
+                // the x axis points where the nose does; |face| < 1 mid-turn
+                const sx = fx >= 0 ? Math.max(0.15, fx) : Math.min(-0.15, fx)
+                quad(f.x, f.y, ca * hl * sx, sa * hl * Math.abs(sx), -sa * hh * Math.sign(sx), ca * hh, 1, f.col, Math.sin(f.phase))
+            }
+        }
+
+        // how far the swell lifts a floating digit (metres)
+        const bobOf = (b: Body) => (b.held || !tank ? 0 : swellAt((b.qx - tank.h) / Wm) * Hm * clamp(b.wetFrac * 3, 0, 1))
+        const buildDigits = () => {
+            let k = 0
+            if (!glyphSet) return 0
+            const aw = glyphSet.aw
+            const ah = glyphSet.ah
+            for (const b of bodies) {
+                const g = b.g
+                if (g.empty || !b.released) continue
+                const ca = Math.cos(b.qa)
+                const sa = Math.sin(b.qa)
+                const bob = bobOf(b)
+                for (let q = 0; q < 6; q++) {
+                    const rx = CORNER_X[q] * g.w
+                    const ry = CORNER_Y[q] * g.h
+                    const lx = (rx - g.cx) / g.pxm
+                    const ly = -(ry - g.cy) / g.pxm
+                    digitData[k++] = b.qx + ca * lx - sa * ly
+                    digitData[k++] = b.qy + bob + sa * lx + ca * ly
+                    digitData[k++] = (g.ax + rx) / aw
+                    digitData[k++] = ry / ah
+                    digitData[k++] = clamp((ry - SPREAD) / Math.max(1, g.h - 2 * SPREAD), 0, 1)
+                }
+            }
+            return k / 5
+        }
+
+        // ------------------------------------------------------ passes
+        // The frame's render settings, filled in each frame (no allocation).
+        const rp = {
+            pw: 1, ph: 1, dw: 1, dh: 1, duvX: 1, duvY: 1, scale: 1, thr: 0.32, dK: 1, edgeX: 0, edgeY: 0, level0: 0.62,
+            mx: 0, my: 0, mz: 1, mw: 1, filling: false, beamK: 0, apexX: 0, apexY: 0, cosL: 1, sinL: 0, simT: 0, scTop: 1, rimW: 1,
+            swA: 0, swK1: 0, swK2: 0, hor: 0.5, sDev: 1,
+        }
+        let waterTop = 1e3
+        const swellAt = (xf: number) =>
+            rp.swA * (Math.sin(xf * rp.swK1 - rp.simT * SWELL_W1) + 0.45 * Math.sin(xf * rp.swK2 + rp.simT * SWELL_W2 + 1.3))
+        const bindDens = (pr: Prog) => {
+            const g = gl!
+            g.activeTexture(g.TEXTURE0)
+            g.bindTexture(g.TEXTURE_2D, dt_.texA)
+            ui(pr.u.uDens, 0)
+            u2(pr.u.uEdge, rp.edgeX, rp.edgeY)
+            u2(pr.u.uDUV, rp.duvX, rp.duvY)
+            u4(pr.u.uSwell, rp.swA, rp.swK1, rp.swK2, rp.simT)
+            u2(pr.u.uRes, rp.pw, rp.ph)
+            u1(pr.u.uDK, rp.dK)
+        }
+        // the water body, the light in it and the sand — only over the rows
+        // the water reaches
+        const drawBack = () => {
+            const g = gl!
+            g.enable(g.BLEND)
+            g.blendFunc(g.ONE, g.ONE_MINUS_SRC_ALPHA)
+            g.enable(g.SCISSOR_TEST)
+            g.scissor(0, 0, rp.pw, Math.max(1, rp.scTop))
+            const Pw = P.water!
+            g.useProgram(Pw.p)
+            bindDens(Pw)
+            u1(Pw.u.uTh, rp.thr)
+            u1(Pw.u.uAlpha, 0.96)
+            u4(Pw.u.uBeam, rp.apexX, rp.apexY, rp.cosL, rp.sinL)
+            u4(Pw.u.uBeamK, rp.beamK, (BEAM_SIGMA * Math.PI) / 180, rp.simT, 1)
+            u3(Pw.u.uTop, top[0], top[1], top[2])
+            u1(Pw.u.uLevel, rp.level0)
+            g.activeTexture(g.TEXTURE3)
+            g.bindTexture(g.TEXTURE_2D, backL.tex)
+            ui(Pw.u.uBack, 3)
+            u1(Pw.u.uHor, rp.hor)
+            u1(Pw.u.uS, rp.sDev)
+            g.bindVertexArray(vaoTri)
+            g.drawArrays(g.TRIANGLES, 0, 3)
+            g.disable(g.SCISSOR_TEST)
+        }
+        // kelp, crabs, fish
+        const drawDeco = (pxPerM: number) => {
+            const g = gl!
+            buildDeco(pxPerM * rp.scale)
+            if (decoN === 0) return
+            const Pd = P.deco!
+            g.useProgram(Pd.p)
+            u4(Pd.u.uMap, rp.mx, rp.my, rp.mz, rp.mw)
+            bindDens(Pd)
+            u1(Pd.u.uTh, rp.thr)
+            u3(Pd.u.uTop, top[0], top[1], top[2])
+            u1(Pd.u.uLevel, rp.level0)
+            g.bindBuffer(g.ARRAY_BUFFER, bufDeco)
+            g.bufferData(g.ARRAY_BUFFER, decoData, g.DYNAMIC_DRAW, 0, decoN * 9)
+            g.bindVertexArray(vaoDeco)
+            g.drawArrays(g.TRIANGLES, 0, decoN)
+        }
+        // the rim (under the digits: each covers its own outline, and its tint
+        // boundary carries the waterline across it), the digits, the spray
+        const drawFront = () => {
+            const g = gl!
+            g.enable(g.BLEND)
+            g.blendFunc(g.ONE, g.ONE_MINUS_SRC_ALPHA)
+            {
+                g.enable(g.SCISSOR_TEST)
+                g.scissor(0, 0, rp.pw, Math.max(1, rp.scTop))
+                const Pr = P.rim!
+                g.useProgram(Pr.p)
+                bindDens(Pr)
+                u2(Pr.u.uTexel, 1 / rp.dw, 1 / rp.dh)
+                u1(Pr.u.uTh, rp.thr)
+                u1(Pr.u.uW, rp.rimW)
+                u1(Pr.u.uRatio, rp.pw / rp.dw)
+                u1(Pr.u.uDpr, rp.scale)
+                g.bindVertexArray(vaoTri)
+                g.drawArrays(g.TRIANGLES, 0, 3)
+                g.disable(g.SCISSOR_TEST)
+            }
+            if (glyphSet) {
+                if (atlasKey !== glyphSet.key) {
+                    atlasKey = glyphSet.key
+                    if (!atlasTex) atlasTex = g.createTexture()
+                    g.bindTexture(g.TEXTURE_2D, atlasTex)
+                    g.pixelStorei(g.UNPACK_ALIGNMENT, 1)
+                    g.texImage2D(g.TEXTURE_2D, 0, g.R8, glyphSet.aw, glyphSet.ah, 0, g.RED, g.UNSIGNED_BYTE, glyphSet.atlas)
+                    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.LINEAR)
+                    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, g.LINEAR)
+                    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_S, g.CLAMP_TO_EDGE)
+                    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_T, g.CLAMP_TO_EDGE)
+                }
+                const nv = buildDigits()
+                if (nv > 0) {
+                    const Pg = P.digit!
+                    g.useProgram(Pg.p)
+                    g.activeTexture(g.TEXTURE1)
+                    g.bindTexture(g.TEXTURE_2D, atlasTex)
+                    u4(Pg.u.uMap, rp.mx, rp.my, rp.mz, rp.mw)
+                    ui(Pg.u.uAtlas, 1)
+                    bindDens(Pg)
+                    u1(Pg.u.uTh, rp.thr)
+                    u3(Pg.u.uTop, top[0], top[1], top[2])
+                    u1(Pg.u.uLevel, rp.level0)
+                    g.bindBuffer(g.ARRAY_BUFFER, bufDigit)
+                    g.bufferData(g.ARRAY_BUFFER, digitData, g.DYNAMIC_DRAW, 0, nv * 5)
+                    g.bindVertexArray(vaoDigit)
+                    g.drawArrays(g.TRIANGLES, 0, nv)
+                }
+            }
+            if (!rp.filling && partCount > 0) {
+                const Ps = P.spray!
+                g.useProgram(Ps.p)
+                u4(Ps.u.uMap, rp.mx, rp.my, rp.mz, rp.mw)
+                u1(Ps.u.uPt, Math.max(2.5, 4.6 * rp.scale))
+                g.bindVertexArray(vaoPart)
+                g.drawArrays(g.POINTS, 0, partCount)
+            }
+        }
+        const blit = (L: Layer) => {
+            const g = gl!
+            const Pb = P.blit!
+            g.useProgram(Pb.p)
+            g.activeTexture(g.TEXTURE2)
+            g.bindTexture(g.TEXTURE_2D, L.tex)
+            ui(Pb.u.uTex, 2)
+            g.bindVertexArray(vaoTri)
+            g.drawArrays(g.TRIANGLES, 0, 3)
+        }
+
+        // ------------------------------------------------------ frame
+        const frame = (now: number): boolean => {
+            const g = gl
+            if (!g || g.isContextLost() || !P.water) return false
+            const c = live.current.cfg
+            const rawDt = last ? Math.min(0.1, (now - last) / 1000) : 1 / 60
+            frameDt = rawDt
+            last = now
+            const rate = clamp(num(c.speed, DEFAULTS.speed), 0, 10) / 5
+            const dt = reduced ? 0 : rawDt
+
+            // ---- size and the world
+            if (sizeDirty) {
+                sizeDirty = false
+                const nS = Math.min(H, W / REF_ASPECT)
+                S = nS
+                Wm = (SIM_S * W) / S
+                Hm = (SIM_S * H) / S
+                sceneVer++
+            }
+            ensureTank()
+            if (!fontAsked) {
+                fontAsked = true
+                loadFont()
+            }
+            if (!started) {
+                started = true
+                const animate = !!c.en.animate && !reduced
+                clock = animate ? -clamp(num(c.en.delay, 0), 0, 10) : 1e3
+                entranceDone = !animate
+            }
+            ensureGlyphs(clock)
+            ensureLife()
+            if (!tank) return false
+            const th = tank.h
+            const pxPerM = S / SIM_S // CSS px per metre
+
+            // ---- the frame's place on screen: rect at most once per frame,
+            // only when something may have moved it
+            if (view.rectDirty || view.shownDirty || ptr.moved || drawn % 30 === 0) {
+                const r = root.getBoundingClientRect()
+                view.left = r.left
+                view.top = r.top
+                view.shown = W > 0 ? r.width / W : 1
+                view.rectDirty = false
+                view.shownDirty = false
+                if (r.width > 0 && r.height > 0 && ptr.id !== -1) {
+                    // frame px → the tank's own px, undoing Placement's
+                    // offset, lean and turn (the stage's CSS transform)
+                    const sh = r.width / W
+                    const p = c.pl
+                    let X = (ptr.cx - r.left) / sh - W / 2 - (clamp(num(p.x, 0), -50, 50) / 100) * W
+                    let Y = (ptr.cy - r.top) / sh - H / 2 - (clamp(num(p.y, 0), -50, 50) / 100) * H
+                    const t = (clamp(num(p.tilt, 0), -80, 80) * Math.PI) / 180
+                    if (t !== 0) {
+                        const Pp = 3 * S
+                        const yy = (Y * Pp) / (Pp * Math.cos(t) + Y * Math.sin(t))
+                        X = (X * (Pp - yy * Math.sin(t))) / Pp
+                        Y = yy
+                    }
+                    const a = (num(p.angle, 0) * Math.PI) / 180
+                    const lx = X * Math.cos(a) + Y * Math.sin(a)
+                    const ly = -X * Math.sin(a) + Y * Math.cos(a)
+                    ptr.x = th + ((lx + W / 2) / W) * Wm
+                    ptr.y = th + (1 - (ly + H / 2) / H) * Hm
+                }
             }
 
-            const t = animationRef.current
-                ? (performance.now() - start) / 1000
-                : frozenT
-            frozenT = t
-            const [r, g, b] = tintRef.current
+            // ---- window motion → the water's frame accelerates
+            const shakeK = clamp(num(c.ia.shake, DEFAULT_INTERACTION.shake), 0, 10) / 5
+            let sx = window.screenX
+            let sy = window.screenY
+            if (c.ia.scroll) {
+                sx += view.left
+                sy += view.top
+            }
+            let impX = 0
+            let impY = 0
+            if (Number.isFinite(mo.x) && rawDt > 0 && !reduced) {
+                const ddx = sx - mo.x
+                const ddy = sy - mo.y
+                // a jump of a large share of the screen is a reset, not a throw
+                if (Math.abs(ddx) + Math.abs(ddy) < 0.4 * (window.screen?.width || 2000)) {
+                    const vx = ddx / rawDt
+                    const vy = ddy / rawDt
+                    const k = 1 - Math.exp(-rawDt / 0.03)
+                    const nfx = mo.fx + (vx - mo.fx) * k
+                    const nfy = mo.fy + (vy - mo.fy) * k
+                    // into the tank's own frame (Placement may have turned it)
+                    const a = (num(c.pl.angle, 0) * Math.PI) / 180
+                    const dvx = nfx - mo.fx
+                    const dvy = nfy - mo.fy
+                    impX = -(dvx * Math.cos(a) + dvy * Math.sin(a)) / pxPerM
+                    impY = (-dvx * Math.sin(a) + dvy * Math.cos(a)) / pxPerM
+                    mo.fx = nfx
+                    mo.fy = nfy
+                } else {
+                    mo.fx = 0
+                    mo.fy = 0
+                }
+                if (ddx !== 0 || ddy !== 0) disturb()
+            }
+            const motionLive = Math.abs(mo.fx) + Math.abs(mo.fy) > 2
+            if (!motionLive) {
+                mo.fx *= 0.5
+                mo.fy *= 0.5
+            }
+            mo.x = sx
+            mo.y = sy
 
-            gl.uniform2f(uResolution, bw, bh)
-            gl.uniform1f(uTime, t)
-            gl.uniform1f(uSpeed, speedRef.current)
-            gl.uniform3f(uTint, r, g, b)
-            gl.uniform1f(uScale, scaleRef.current)
-            gl.uniform1f(uContrast, contrastRef.current)
-            gl.uniform1f(uIterations, iterationsRef.current)
+            // ---- pointer: grab a digit, or stir
+            if (ptr.down) {
+                ptr.down = false
+                let hit = -1
+                if (c.ia.grab) {
+                    const margin = Math.max(0.05 * SIM_S * 0.3, 14 / pxPerM)
+                    let bestD = margin
+                    for (let i = 0; i < bodies.length; i++) {
+                        const b = bodies[i]
+                        if (!b.released || b.g.empty) continue
+                        const dx = ptr.x - b.x
+                        const dy = ptr.y - b.y
+                        if (dx * dx + dy * dy > (b.g.rad + margin) ** 2) continue
+                        const ca = Math.cos(b.a)
+                        const sa = Math.sin(b.a)
+                        const lx = ca * dx + sa * dy
+                        const ly = -sa * dx + ca * dy
+                        const d = sdfAt(b.g, b.g.cx + lx * b.g.pxm, b.g.cy - ly * b.g.pxm) / b.g.pxm
+                        if (d < bestD) {
+                            bestD = d
+                            hit = i
+                        }
+                    }
+                }
+                if (hit >= 0) {
+                    const b = bodies[hit]
+                    const dx = ptr.x - b.x
+                    const dy = ptr.y - b.y
+                    const ca = Math.cos(b.a)
+                    const sa = Math.sin(b.a)
+                    b.gx = ca * dx + sa * dy
+                    b.gy = -sa * dx + ca * dy
+                    b.held = true
+                    ptr.mode = 1
+                    ptr.body = hit
+                    root.style.cursor = "grabbing"
+                } else if (c.ia.stir) {
+                    ptr.mode = 2
+                    pad.on = true
+                    pad.x = ptr.x
+                    pad.y = ptr.y
+                    pad.vx = 0
+                    pad.vy = 0
+                } else {
+                    end()
+                }
+                ptr.px = ptr.x
+                ptr.py = ptr.y
+                disturb()
+            }
+            if (ptr.mode !== 0 && dt > 0) {
+                const k = 1 - Math.exp(-dt / 0.03)
+                ptr.vx += ((ptr.x - ptr.px) / dt - ptr.vx) * k
+                ptr.vy += ((ptr.y - ptr.py) / dt - ptr.vy) * k
+                ptr.px = ptr.x
+                ptr.py = ptr.y
+                disturb()
+                if (ptr.mode === 2) {
+                    pad.x = clamp(ptr.x, th, th + Wm)
+                    pad.y = clamp(ptr.y, th, th + Hm)
+                    const sp = Math.hypot(ptr.vx, ptr.vy)
+                    const cap = sp > 5 ? 5 / sp : 1
+                    pad.vx = ptr.vx * cap
+                    pad.vy = ptr.vy * cap
+                }
+            }
+            ptr.moved = false
 
-            pointerActiveRef.current +=
-                (pointerActiveTargetRef.current - pointerActiveRef.current) *
-                0.08
-            gl.uniform2f(uPointer, pointerRef.current.x, pointerRef.current.y)
-            gl.uniform1f(
-                uPointerStrength,
-                pointerStrengthRef.current * pointerActiveRef.current
-            )
+            // ---- entrance clock
+            const prevClock = clock
+            clock += dt
+            if (!entranceDone && clock >= FILL_TIME + 2) entranceDone = true
+            for (const b of bodies)
+                if (!b.released && clock >= b.releaseAt) {
+                    b.released = true
+                    disturb()
+                }
+            const fillT = clamp(clock / FILL_TIME, 0, 1)
+            const rise = (1 - (1 - Math.pow(1 - fillT, 3))) * (level() * Hm + 0.06 * Hm)
+            const filling = fillT < 1
+            if (filling || prevClock < FILL_TIME) densDirty = true
 
-            gl.drawArrays(gl.TRIANGLES, 0, 6)
+            // ---- simulate (equal substeps that fill the frame)
+            const simDt = Math.min(dt * rate, MAX_SUBSTEPS * STEP_MAX)
+            if (simDt > 0 && simAwake) {
+                let hasBodiesFlying = false
+                for (const b of bodies) if (b.released && b.entering) hasBodiesFlying = true
+                if (impX !== 0 || impY !== 0) {
+                    const ix = impX * shakeK
+                    const iy = impY * shakeK
+                    if (!filling) tank.addVel(ix, iy)
+                    for (const b of bodies)
+                        if (b.released && !b.held) {
+                            b.vx += ix
+                            b.vy += iy
+                        }
+                }
+                const n = Math.max(1, Math.ceil(simDt / STEP_MAX - 1e-6))
+                const h = simDt / n
+                const k = DAMP + (DAMP_QUIET - DAMP) * clamp((quietFor - QUIET_T0) / (QUIET_T1 - QUIET_T0), 0, 1)
+                const damp = Math.exp(-k * h)
+                for (let i = 0; i < n; i++) {
+                    if (filling) {
+                        // the water is still rising into place: only the
+                        // digits fall
+                        stepBodies(h, gravity(), ptr.x, ptr.y)
+                    } else {
+                        const t0 = performance.now()
+                        simulate(h, ptr.x, ptr.y, damp)
+                        const ms = performance.now() - t0
+                        costEma = costN++ < 10 ? ms : costEma + (ms - costEma) * 0.05
+                    }
+                }
+                // too slow for this device: lighten the solver a step at a
+                // time (JIT warm-up excused for the first 40 steps)
+                if (costN > 40) {
+                    const budget = simTier === 0 ? 5 : 7
+                    slowSteps = costEma > budget ? slowSteps + n : 0
+                    if (slowSteps > 45 && simScale > 0.3) {
+                        slowSteps = 0
+                        costN = 0
+                        if (simTier === 0) simTier = 1
+                        else {
+                            simScale *= 0.65
+                            const shift = tank.thin(0.65)
+                            for (const b of bodies) {
+                                b.x += shift
+                                b.y += shift
+                            }
+                            for (const f of fish) {
+                                f.x += shift
+                                f.y += shift
+                                f.yT += shift
+                            }
+                            readWater()
+                        }
+                    }
+                }
+                if (!filling) {
+                    tank.measure()
+                    const el = tank.snapT >= 0 ? simT - tank.snapT : 0
+                    tank.track(simT)
+                    // the digits, by the same quarter-second displacement
+                    if (el >= 0.25 || tank.snapT === simT)
+                        for (const b of bodies) {
+                            if (el >= 0.25) b.drift = (Math.hypot(b.x - b.px, b.y - b.py) + 0.2 * Math.abs(b.a - b.pa)) / el
+                            b.px = b.x
+                            b.py = b.y
+                            b.pa = b.a
+                        }
+                }
+                densDirty = true
+                // sleep once the water and the digits are still
+                let bodyMove = 0
+                for (const b of bodies) bodyMove = Math.max(bodyMove, b.held ? 1 : b.drift, b.released ? 0 : 1)
+                const still = !filling && tank.motion < 0.05 && bodyMove < 0.05 && ptr.mode === 0 && !motionLive && !hasBodiesFlying
+                calmFor = still ? calmFor + rawDt : 0
+                quietFor += rawDt
+                if (calmFor > 1.5) simAwake = false
+            }
+            simT += dt * rate
+            // a still frame still needs to know how wet each digit is
+            if (reduced) stepBodies(0, gravity(), ptr.x, ptr.y)
+
+            // ---- the digits' drawn pose
+            {
+                const k = 1 - Math.exp(-rawDt / 0.045)
+                for (const b of bodies) {
+                    if (!Number.isFinite(b.qx) || b.held || reduced) {
+                        b.qx = b.x
+                        b.qy = b.y
+                        b.qa = b.a
+                        continue
+                    }
+                    b.qx += (b.x - b.qx) * k
+                    b.qy += (b.y - b.qy) * k
+                    let d = b.a - b.qa
+                    d -= Math.round(d / (2 * Math.PI)) * 2 * Math.PI
+                    b.qa += d * k
+                }
+            }
+
+            // ---- life
+            if (dt > 0 && rate > 0) stepLife(dt * rate)
+            const swellMoves = clamp(num(c.adv.swell, DEFAULT_ADVANCED.swell), 0, 300) > 0
+            const cloudsMove = !!sg && skyStage >= 0 && cloudsFlow(c.cl)
+            const lifeMoves = rate > 0 && !reduced && (fish.length > 0 || crabs.length > 0 || kelp.length > 0 || swellMoves || cloudsMove)
+
+            // ------------------------------------------------ resolution
+            const dpr = Math.min(MAX_DPR, window.devicePixelRatio || 1)
+            let scale = Math.min(MAX_DPR, dpr * clamp(view.shown, 1, 2)) * quality
+            scale = Math.max(Math.min(1, dpr), Math.min(scale, Math.sqrt(PIXEL_CAP / Math.max(1, W * H))))
+            const pw = Math.max(1, Math.round(W * scale))
+            const ph = Math.max(1, Math.round(H * scale))
+            const animating = (!reduced && (simAwake || filling || lifeMoves || !entranceDone)) || skyBusy()
+            // a settled (or reduced-motion) frame redraws only for a change
+            if (!animating && c === lastCfg && pw === lastPw && ph === lastPh && !densDirty && backWant === backKey) return false
+            if (c !== lastCfg || pw !== lastPw || ph !== lastPh) sceneVer++
+            lastCfg = c
+            lastPw = pw
+            lastPh = ph
+            if (canvas.width !== pw || canvas.height !== ph) {
+                canvas.width = pw
+                canvas.height = ph
+            }
+            updateColors()
+            // The tile holds about a CSS px of detail, so the sky draws no finer
+            // than that, whatever the water's density; a device short of time
+            // gives it up along with the water.
+            skyW = Math.max(1, Math.round(W * Math.min(1, dpr) * quality))
+            skyH = Math.max(1, Math.round(H * Math.min(1, dpr) * quality))
+            drawSky(now)
+
+            // density target
+            let dk = DENS_K
+            const kernM = KERN * tank.dx
+            if (2 * kernM * pxPerM * dk > maxPoint) dk = maxPoint / (2 * kernM * pxPerM)
+            const dw = Math.max(8, Math.round(W * dk))
+            const dh = Math.max(8, Math.round(H * dk))
+            sizeDensity(g, dw, dh)
+            // The field sits in its texture's corner at this size. At a new
+            // size it is redrawn, whatever the water is doing, and copied
+            // straight in: folded over the old one, the columns a growing
+            // frame uncovers read half empty and cut a line down the water.
+            if (dw !== rp.dw || dh !== rp.dh) {
+                dt_.fresh = true
+                densDirty = true
+            }
+
+            rp.pw = pw
+            rp.ph = ph
+            rp.dw = dw
+            rp.dh = dh
+            rp.duvX = dw / dt_.w
+            rp.duvY = dh / dt_.h
+            rp.scale = scale
+            rp.thr = clamp(num(c.adv.surface, DEFAULT_ADVANCED.surface), 0.1, 0.9)
+            rp.dK = dt_.float ? 1 : 2
+            rp.edgeX = (kernM * 1.05) / Wm
+            rp.edgeY = (kernM * 1.05) / Hm
+            rp.level0 = 1 - level()
+            rp.mx = th
+            rp.my = th
+            rp.mz = 2 / Wm
+            rp.mw = 2 / Hm
+            rp.filling = filling
+
+            // ---- 1. density
+            if (densDirty) {
+                densDirty = false
+                sceneVer++
+                const nP = tank.n
+                let nG = 0
+                for (const b of bodies) if (b.released) nG += b.g.n + b.g.cn
+                const need = (nP + nG) * 3
+                if (partData.length < need) partData = new Float32Array(Math.ceil(need * 1.25))
+                const pos = tank.pos
+                const dens = tank.dens
+                const ny = tank.ny
+                const inv = tank.inv
+                const owner = tank.owner
+                const lone = tank.particleRestDensity * 0.3
+                const sprayOk = !filling && tank.stepped
+                let top = 0
+                for (let i = 0; i < nP; i++) {
+                    const x = pos[2 * i]
+                    const y = pos[2 * i + 1]
+                    if (y > top) top = y
+                    partData[i * 3] = x
+                    partData[i * 3 + 1] = y
+                    let spray = false
+                    if (sprayOk) {
+                        const cell = Math.floor(x * inv) * ny + Math.floor(y * inv)
+                        // a drop in flight: alone, moving, and clear of the walls
+                        // and of any body (particles resting there read thin too)
+                        const vx = tank.vel[2 * i]
+                        const vy = tank.vel[2 * i + 1]
+                        spray =
+                            dens[cell] < lone &&
+                            dens[cell - ny] < lone &&
+                            dens[cell + ny] < lone &&
+                            dens[cell - 1] < lone &&
+                            dens[cell + 1] < lone &&
+                            vx * vx + vy * vy > 1.4 &&
+                            x > th * 3 &&
+                            x < th + Wm - 2 * th &&
+                            y > th * 3 &&
+                            y < th + Hm - 2 * th &&
+                            owner[cell] < 0 &&
+                            owner[cell - ny] < 0 &&
+                            owner[cell + ny] < 0 &&
+                            owner[cell - 1] < 0 &&
+                            owner[cell + 1] < 0
+                    }
+                    partData[i * 3 + 2] = spray ? -1 : 1
+                }
+                // the rows that can hold water (or its rim), for scissoring
+                waterTop = top - rise + kernM
+                let k = nP * 3
+                let ghosts = 0
+                for (const b of bodies) {
+                    if (!b.released) continue
+                    const gg = b.g
+                    const ca = Math.cos(b.qa)
+                    const sa = Math.sin(b.qa)
+                    const bx = Number.isFinite(b.qx) ? b.qx : b.x
+                    const by = Number.isFinite(b.qx) ? b.qy : b.y
+                    for (let i = 0; i < gg.n; i++) {
+                        const w = b.wet[i]
+                        if (w < 0.02) continue
+                        partData[k++] = bx + ca * gg.sx[i] - sa * gg.sy[i]
+                        partData[k++] = by + sa * gg.sx[i] + ca * gg.sy[i]
+                        partData[k++] = clamp((w - 0.25) * 2, 0, 1)
+                        ghosts++
+                    }
+                    for (let i = 0; i < gg.cn; i++) {
+                        const w = b.cwet[i]
+                        if (w < 0.02) continue
+                        partData[k++] = bx + ca * gg.csx[i] - sa * gg.csy[i]
+                        partData[k++] = by + sa * gg.csx[i] + ca * gg.csy[i]
+                        partData[k++] = clamp((w - 0.25) * 2, 0, 1)
+                        ghosts++
+                    }
+                }
+                g.bindBuffer(g.ARRAY_BUFFER, bufPart)
+                g.bufferData(g.ARRAY_BUFFER, partData, g.DYNAMIC_DRAW, 0, (nP + ghosts) * 3)
+                partCount = nP
+                ghostCount = ghosts
+                g.bindFramebuffer(g.FRAMEBUFFER, dt_.fbo)
+                g.viewport(0, 0, dt_.w, dt_.h)
+                g.clearColor(0, 0, 0, 0)
+                g.clear(g.COLOR_BUFFER_BIT)
+                g.viewport(0, 0, dw, dh)
+                g.enable(g.BLEND)
+                g.blendFunc(g.ONE, g.ONE)
+                const Pp = P.splat!
+                g.useProgram(Pp.p)
+                u4(Pp.u.uMap, rp.mx, rp.my, rp.mz, rp.mw)
+                const bulk = (Math.PI * kernM * kernM) / (4 * tank.dx * tank.dy)
+                u1(Pp.u.uK, 1 / (bulk * rp.dK))
+                u1(Pp.u.uPt, 2 * kernM * (dw / Wm))
+                g.bindVertexArray(vaoPart)
+                u1(Pp.u.uRise, rise)
+                g.drawArrays(g.POINTS, 0, partCount)
+                if (ghostCount > 0) {
+                    u1(Pp.u.uRise, 0)
+                    g.drawArrays(g.POINTS, partCount, ghostCount)
+                }
+                // blur across, then down, back into the field
+                g.disable(g.BLEND)
+                const Pb = P.blur!
+                g.useProgram(Pb.p)
+                g.activeTexture(g.TEXTURE0)
+                ui(Pb.u.uSrc, 0)
+                g.uniform2i(Pb.u.uMax, dw - 1, dh - 1)
+                g.bindVertexArray(vaoTri)
+                g.bindFramebuffer(g.FRAMEBUFFER, dt_.fbo2)
+                g.bindTexture(g.TEXTURE_2D, dt_.tex)
+                g.uniform2i(Pb.u.uDir, 1, 0)
+                g.drawArrays(g.TRIANGLES, 0, 3)
+                g.bindFramebuffer(g.FRAMEBUFFER, dt_.fbo)
+                g.bindTexture(g.TEXTURE_2D, dt_.tex2)
+                g.uniform2i(Pb.u.uDir, 0, 1)
+                g.drawArrays(g.TRIANGLES, 0, 3)
+                // fold it into the field the passes draw from. Each solver
+                // step drops every particle ≈0.4 px under gravity and the
+                // pressure solve and the spacing pass lift it back, so the
+                // surface carries a fine per-step flicker; its waves move far
+                // slower. A ≈30 ms fold keeps the waves and loses the flicker.
+                // A fresh field (first frame, resize, refill, the entrance's
+                // rise) is copied straight in, so nothing trails.
+                const Pc = P.blit!
+                g.useProgram(Pc.p)
+                g.bindFramebuffer(g.FRAMEBUFFER, dt_.fboA)
+                if (dt_.fresh) {
+                    g.viewport(0, 0, dt_.w, dt_.h)
+                    g.clear(g.COLOR_BUFFER_BIT)
+                    g.viewport(0, 0, dw, dh)
+                }
+                g.bindTexture(g.TEXTURE_2D, dt_.tex)
+                ui(Pc.u.uTex, 0)
+                const fold = dt_.fresh || filling || reduced ? 1 : 1 - Math.exp(-Math.max(rawDt, 1 / 240) / SURF_TAU)
+                dt_.fresh = false
+                if (fold < 1) {
+                    g.enable(g.BLEND)
+                    g.blendColor(0, 0, 0, fold)
+                    g.blendFunc(g.CONSTANT_ALPHA, g.ONE_MINUS_CONSTANT_ALPHA)
+                }
+                g.drawArrays(g.TRIANGLES, 0, 3)
+                g.disable(g.BLEND)
+                g.bindFramebuffer(g.FRAMEBUFFER, null)
+            }
+
+            // ---- 2. the light, which only moves while the shaft fades in
+            const beamOn = clamp((clock - BEAM_T0) / (BEAM_T1 - BEAM_T0), 0, 1)
+            const lean = (clamp(num(c.adv.beamAngle, DEFAULT_ADVANCED.beamAngle), -80, 80) * Math.PI) / 180
+            rp.beamK = (clamp(num(c.adv.beam, 100), 0, 300) / 100) * beamOn
+            rp.apexX = ((W - REF_ASPECT * S) / 2 + BEAM_AX * S) * scale
+            rp.apexY = ((H - S) / 2 + BEAM_AY * S) * scale
+            rp.cosL = Math.cos(lean)
+            rp.sinL = Math.sin(lean)
+            rp.simT = simT
+            rp.hor = rp.level0 + FLOOR_HOR * (1 - rp.level0)
+            rp.sDev = S * scale
+            // bake the scene behind the water when its size or colour change
+            // (held 150 ms while a resize is dragged; the old bake stretches)
+            {
+                const want = `${pw}|${ph}|${rp.hor.toFixed(4)}|${top[0]}|${top[1]}|${top[2]}`
+                if (want !== backWant) {
+                    backWant = want
+                    backSince = now
+                }
+                if (want !== backKey && (!backL.tex || now - backSince > 150)) {
+                    backKey = want
+                    sizeLayer(g, backL, pw, ph)
+                    g.bindFramebuffer(g.FRAMEBUFFER, backL.fbo)
+                    g.viewport(0, 0, pw, ph)
+                    g.disable(g.BLEND)
+                    const Pk = P.back!
+                    g.useProgram(Pk.p)
+                    u2(Pk.u.uRes, pw, ph)
+                    u1(Pk.u.uS, rp.sDev)
+                    u1(Pk.u.uHor, rp.hor)
+                    u3(Pk.u.uTop, top[0], top[1], top[2])
+                    u1(Pk.u.uLevel, rp.level0)
+                    g.bindVertexArray(vaoTri)
+                    g.drawArrays(g.TRIANGLES, 0, 3)
+                    g.bindFramebuffer(g.FRAMEBUFFER, null)
+                    sceneVer++
+                }
+                if (!backL.tex) return animating
+            }
+            const swellK = reduced ? 0 : clamp(num(c.adv.swell, DEFAULT_ADVANCED.swell), 0, 300) / 100
+            rp.swA = (SWELL_A * swellK * S) / H
+            rp.swK1 = (2 * Math.PI * W) / (SWELL_L1 * S)
+            rp.swK2 = (2 * Math.PI * W) / (SWELL_L2 * S)
+            // rows (device px from the bottom) the water and its rim can reach
+            rp.scTop = Math.min(ph, Math.max(Math.ceil(((waterTop - th) * pxPerM + rp.swA * 1.5 * H) * scale) + 4, Math.ceil((1 - rp.hor) * ph) + 2))
+            rp.rimW = (clamp(num(c.adv.rimWidth, DEFAULT_ADVANCED.rimWidth), 0, 6) * scale) / 2
+
+            // ---- 3. onto the canvas. Still water (and the digits on it) is
+            // drawn once into two cached layers; a frame is then two copies
+            // and the fish, kelp and crabs between them.
+            // (a moving swell redraws the water every frame)
+            const still = !simAwake && !filling && entranceDone && !reduced && rp.swA === 0
+            idleRate = !simAwake && !filling && entranceDone && ptr.mode === 0
+            if (still) {
+                sizeLayer(g, layers[0], pw, ph)
+                sizeLayer(g, layers[1], pw, ph)
+                if (layerVer !== sceneVer) {
+                    layerVer = sceneVer
+                    g.bindFramebuffer(g.FRAMEBUFFER, layers[0].fbo)
+                    g.viewport(0, 0, pw, ph)
+                    g.clearColor(0, 0, 0, 0)
+                    g.clear(g.COLOR_BUFFER_BIT)
+                    drawBack()
+                    g.bindFramebuffer(g.FRAMEBUFFER, layers[1].fbo)
+                    g.clear(g.COLOR_BUFFER_BIT)
+                    drawFront()
+                    g.bindFramebuffer(g.FRAMEBUFFER, null)
+                }
+                g.viewport(0, 0, pw, ph)
+                g.clearColor(0, 0, 0, 0)
+                g.clear(g.COLOR_BUFFER_BIT)
+                g.enable(g.BLEND)
+                g.blendFunc(g.ONE, g.ONE_MINUS_SRC_ALPHA)
+                blit(layers[0])
+                drawDeco(pxPerM)
+                blit(layers[1])
+            } else {
+                layerVer = -1
+                g.viewport(0, 0, pw, ph)
+                g.clearColor(0, 0, 0, 0)
+                g.clear(g.COLOR_BUFFER_BIT)
+                drawBack()
+                drawDeco(pxPerM)
+                drawFront()
+            }
+            g.bindVertexArray(null)
+            drawn++
+
+            // ---- DOM: the shaft fades in; the digits' hit areas follow them
+            if (beamEl) {
+                const o = beamOn.toFixed(3)
+                if (beamEl.style.opacity !== o) beamEl.style.opacity = o
+            }
+            if (handleBox) {
+                const kids = handleBox.children
+                for (let i = 0; i < kids.length && i < MAX_DIGITS; i++) {
+                    const el = kids[i] as HTMLElement
+                    const b = bodies[i]
+                    const hc = i * 5
+                    if (!b || !b.released || b.g.empty || !c.ia.grab) {
+                        if (handleCache[hc] !== -1) {
+                            handleCache[hc] = -1
+                            el.style.display = "none"
+                        }
+                        continue
+                    }
+                    const gg = b.g
+                    const ca = Math.cos(b.qa)
+                    const sa = Math.sin(b.qa)
+                    const lx = (gg.w / 2 - gg.cx) / gg.pxm
+                    const ly = -(gg.h / 2 - gg.cy) / gg.pxm
+                    const wpx = ((gg.w - 2 * SPREAD) / gg.pxm) * pxPerM
+                    const hpx = ((gg.h - 2 * SPREAD) / gg.pxm) * pxPerM
+                    const tx = (b.qx + ca * lx - sa * ly - th) * pxPerM - wpx / 2
+                    const ty = H - (b.qy + bobOf(b) + sa * lx + ca * ly - th) * pxPerM - hpx / 2
+                    // write only when it has moved
+                    if (
+                        handleCache[hc] === -1 ||
+                        Math.abs(handleCache[hc + 1] - tx) > 0.1 ||
+                        Math.abs(handleCache[hc + 2] - ty) > 0.1 ||
+                        Math.abs(handleCache[hc + 3] - b.qa) > 0.002 ||
+                        Math.abs(handleCache[hc + 4] - wpx) > 0.1
+                    ) {
+                        if (handleCache[hc] === -1) el.style.display = "block"
+                        handleCache[hc] = 1
+                        handleCache[hc + 1] = tx
+                        handleCache[hc + 2] = ty
+                        handleCache[hc + 3] = b.qa
+                        handleCache[hc + 4] = wpx
+                        el.style.transform = `translate(${tx.toFixed(1)}px, ${ty.toFixed(1)}px) rotate(${(-b.qa).toFixed(4)}rad)`
+                        el.style.width = `${wpx.toFixed(1)}px`
+                        el.style.height = `${hpx.toFixed(1)}px`
+                    }
+                }
+            }
+
+            // ------------------------------------------------ quality ladder
+            if (animating) {
+                lates[lateN % lates.length] = (rawDt * 1000) / (16.7 * divisor)
+                lateN++
+                if (lateN > 30) {
+                    const med = median(lates, lateN)
+                    if (med > 1.55) {
+                        slow++
+                        fast = 0
+                        if (slow > 20 && quality > QUALITY_FLOOR) {
+                            quality = Math.max(QUALITY_FLOOR, quality * 0.85)
+                            slow = 0
+                            if (drawn - lastRaise < 120) raiseLocked = true
+                        }
+                    } else if (med < 1.14) {
+                        fast++
+                        slow = 0
+                        if (fast > 120 && quality < 1 && !raiseLocked) {
+                            quality = Math.min(1, quality / 0.85)
+                            lastRaise = drawn
+                            fast = 0
+                        }
+                    }
+                }
+            }
+            // (a bake held back by a resize still has to land)
+            return animating || backWant !== backKey
         }
+        let partCount = 0
+        let ghostCount = 0
+        const handleCache = new Float64Array(MAX_DIGITS * 5).fill(-1)
 
-        const loop = () => {
-            draw()
-            rafId = requestAnimationFrame(loop)
-        }
-
-        const ro = new ResizeObserver(() => draw())
-        ro.observe(canvas)
-
-        draw()
-        loop()
+        wake()
 
         return () => {
-            cancelAnimationFrame(rafId)
+            running = false
+            cancelAnimationFrame(raf)
+            window.clearInterval(idlePoll)
+            wakeRef.current = () => {}
             ro.disconnect()
+            io.disconnect()
+            mq?.removeEventListener?.("change", onMq)
+            document.removeEventListener("visibilitychange", onVis)
+            window.removeEventListener("scroll", onScroll, { capture: true })
+            window.removeEventListener("devicemotion", onMotion)
+            root.removeEventListener("pointerdown", onDown)
+            root.removeEventListener("pointermove", onMove)
+            root.removeEventListener("pointerup", onUp)
+            root.removeEventListener("pointercancel", onUp)
+            root.removeEventListener("lostpointercapture", onLostCapture)
+            root.removeEventListener("dragstart", onDrag)
+            root.removeEventListener("selectstart", onDrag)
+            canvas.removeEventListener("webglcontextlost", onLost)
+            canvas.removeEventListener("webglcontextrestored", onRestored)
+            skyEl?.removeEventListener("webglcontextlost", onSkyLost)
+            skyEl?.removeEventListener("webglcontextrestored", onSkyRestored)
+            if (sg && !sg.isContextLost()) {
+                sg.deleteVertexArray(skyVao)
+                for (const p of skyProgs) sg.deleteProgram(p)
+                for (const t of skyTex) sg.deleteTexture(t)
+                for (const f of skyFbo) sg.deleteFramebuffer(f)
+            }
+            const g = gl
+            if (g && !g.isContextLost()) {
+                for (const v of [vaoTri, vaoPart, vaoDeco, vaoDigit]) g.deleteVertexArray(v)
+                for (const b of [bufPart, bufDeco, bufDigit]) g.deleteBuffer(b)
+                g.deleteFramebuffer(dt_.fbo)
+                g.deleteTexture(dt_.tex)
+                g.deleteFramebuffer(dt_.fbo2)
+                g.deleteTexture(dt_.tex2)
+                g.deleteFramebuffer(dt_.fboA)
+                g.deleteTexture(dt_.texA)
+                g.deleteTexture(atlasTex)
+                for (const L of [...layers, backL]) {
+                    g.deleteFramebuffer(L.fbo)
+                    g.deleteTexture(L.tex)
+                }
+                for (const k of Object.keys(P)) if (P[k]) g.deleteProgram(P[k]!.p)
+            }
         }
     }, [])
 
-    const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-        const canvas = canvasRef.current
-        if (!canvas) return
-        const rect = canvas.getBoundingClientRect()
-        if (rect.width === 0 || rect.height === 0) return
-        pointerRef.current.x = (e.clientX - rect.left) / rect.width
-        pointerRef.current.y = 1 - (e.clientY - rect.top) / rect.height
-        pointerActiveTargetRef.current = 1
-    }
-
-    const handlePointerLeave = () => {
-        pointerActiveTargetRef.current = 0
-    }
-
+    // ---------------------------------------------------------------- DOM
+    // Placement turns the tank (water, digits, life) as one object; the page
+    // and the light shaft behind it stay put. Turn and lean first, offset last.
+    const tilt = clamp(num(pl.tilt, 0), -80, 80)
+    const angle = num(pl.angle, 0)
+    const ox = clamp(num(pl.x, 0), -50, 50) / 100
+    const oy = clamp(num(pl.y, 0), -50, 50) / 100
+    const stageTransform =
+        ox !== 0 || oy !== 0 || tilt !== 0 || angle !== 0
+            ? `translate(calc(var(--w) * ${ox}), calc(var(--h) * ${oy}))` +
+              (tilt !== 0 ? ` perspective(calc(var(--s) * 3)) rotateX(${tilt}deg)` : "") +
+              (angle !== 0 ? ` rotate(${angle}deg)` : "")
+            : undefined
+    const nChars = charsOf(digits).length
     return (
         <div
+            ref={rootRef}
+            role="img"
+            aria-label={digits}
             style={{
                 position: "relative",
-                width: typeof width === "number" && width > 0 ? width : "100%",
-                height:
-                    typeof height === "number" && height > 0 ? height : "100%",
-                minWidth: 1200,
-                minHeight: 800,
+                width: "100%",
+                height: "100%",
+                aspectRatio: `${REF_W} / ${REF_H}`,
                 overflow: "hidden",
-                background: backgroundColor || "#000",
+                background,
+                touchAction: "pan-y",
+                userSelect: "none",
+                WebkitUserSelect: "none",
                 ...style,
             }}
-            onPointerMove={handlePointerMove}
-            onPointerLeave={handlePointerLeave}
         >
             <canvas
-                ref={canvasRef}
-                style={{
-                    position: "absolute",
-                    inset: 0,
-                    width: "100%",
-                    height: "100%",
-                    display: "block",
-                    opacity: safeOpacity,
-                }}
+                ref={skyRef}
+                aria-hidden="true"
+                style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none", opacity: 0, transition: "opacity 0.4s" }}
             />
-            {safeBlur > 0 && (
-                <div
-                    style={{
-                        position: "absolute",
-                        inset: 0,
-                        backdropFilter: `blur(${safeBlur}px)`,
-                        WebkitBackdropFilter: `blur(${safeBlur}px)`,
-                    }}
+            <div
+                aria-hidden="true"
+                style={{ position: "absolute", inset: 0, transform: stageTransform, transformOrigin: "50% 50%", pointerEvents: "none" }}
+            >
+                <canvas
+                    ref={canvasRef}
+                    style={{ position: "absolute", inset: 0, width: "100%", height: "100%", display: fallback ? "none" : "block" }}
                 />
-            )}
+                {fallback && (
+                    <div
+                        style={{
+                            position: "absolute",
+                            left: 0,
+                            right: 0,
+                            bottom: 0,
+                            height: `${clamp(num(waterLevel, DEFAULTS.waterLevel), 5, 85)}%`,
+                            background: `linear-gradient(${waterColor}, color-mix(in srgb, ${waterColor} 40%, black))`,
+                            borderTop: "1.5px solid rgba(210,230,230,0.85)",
+                            opacity: 0.96,
+                        }}
+                    />
+                )}
+                <div ref={handlesRef} style={{ position: "absolute", left: 0, top: 0, width: 0, height: 0 }}>
+                    {Array.from({ length: nChars }, (_, i) => (
+                        <div
+                            key={i}
+                            style={{
+                                position: "absolute",
+                                left: 0,
+                                top: 0,
+                                display: "none",
+                                touchAction: "none",
+                                cursor: "grab",
+                                pointerEvents: "auto",
+                                transformOrigin: "50% 50%",
+                            }}
+                        />
+                    ))}
+                </div>
+            </div>
         </div>
     )
 }
+
+// ---------------------------------------------------------------- controls
+
+// Control order arranged in the builder.
+addPropertyControls(TurquoiseCay, {
+    // ── Background
+    background: {
+        type: ControlType.Color,
+        title: "Background",
+        defaultValue: DEFAULTS.background,
+        description: "The sky at its top; it lightens toward the waterline.",
+    },
+    waterColor: {
+        type: ControlType.Color,
+        title: "Water",
+        defaultValue: DEFAULTS.waterColor,
+        description: "The water's turquoise. The surface's underside reads lighter, the far water darker, the floor's haze paler.",
+    },
+    // ── Content
+    digits: {
+        type: ControlType.String,
+        title: "Digits",
+        defaultValue: DEFAULTS.digits,
+        description: `The characters that sink and float, up to ${MAX_DIGITS}.`,
+    },
+    // ── Structure
+    waterLevel: {
+        type: ControlType.Number,
+        title: "Water Level",
+        unit: "%",
+        defaultValue: DEFAULTS.waterLevel,
+        min: 5,
+        max: 85,
+        step: 1,
+        description: "Height of the still water, as a share of the frame. Resizing the frame afterwards keeps the water and moves the walls.",
+    },
+    life: {
+        type: ControlType.Object,
+        title: "Life",
+        controls: {
+            fish: { type: ControlType.Number, title: "Fish", defaultValue: 12, min: 0, max: 16, step: 1, description: "Fish swimming the lower water." },
+            crabs: { type: ControlType.Number, title: "Crabs", defaultValue: 0, min: 0, max: 6, step: 1, description: "Crabs on the sand." },
+            kelp: {
+                type: ControlType.Number,
+                title: "Kelp",
+                defaultValue: 0,
+                min: 0,
+                max: 12,
+                step: 1,
+                description: "Tufts of sea grass by the rocks, swaying with the water. With no life at all, still water draws nothing.",
+            },
+        },
+    },
+    clouds: {
+        type: ControlType.Object,
+        title: "Clouds",
+        controls: {
+            show: {
+                type: ControlType.Boolean,
+                title: "Show",
+                defaultValue: true,
+                enabledTitle: "On",
+                disabledTitle: "Off",
+                description: "Off leaves a clear sky.",
+            },
+            amount: {
+                type: ControlType.Number,
+                title: "Amount",
+                defaultValue: 5,
+                min: 0,
+                max: 10,
+                step: 0.1,
+                description: "How much of the sky is cloud: 0 is clear, 5 fair-weather cumulus, 10 heavy banks.",
+                hidden: (p: Partial<Clouds>) => p.show === false,
+            },
+            size: {
+                type: ControlType.Number,
+                title: "Size",
+                unit: "%",
+                defaultValue: 100,
+                min: 40,
+                max: 250,
+                step: 1,
+                description: "How big the clouds draw.",
+                hidden: (p: Partial<Clouds>) => p.show === false,
+            },
+            softness: {
+                type: ControlType.Number,
+                title: "Softness",
+                defaultValue: 2,
+                min: 0,
+                max: 10,
+                step: 0.1,
+                description: "How their edges fade into the sky: 0 is crisp, 10 misty.",
+                hidden: (p: Partial<Clouds>) => p.show === false,
+            },
+            color: {
+                type: ControlType.Color,
+                title: "Color",
+                defaultValue: "#FFFFFF",
+                description: "The clouds where the sun lights them.",
+                hidden: (p: Partial<Clouds>) => p.show === false,
+            },
+            shade: {
+                type: ControlType.Color,
+                title: "Shade",
+                defaultValue: "#8FA9CC",
+                description: "Their shaded undersides.",
+                hidden: (p: Partial<Clouds>) => p.show === false,
+            },
+            wisps: {
+                type: ControlType.Number,
+                title: "Wisps",
+                defaultValue: 5,
+                min: 0,
+                max: 10,
+                step: 0.1,
+                description: "The thin high veils behind the cumulus. 0 removes them.",
+                hidden: (p: Partial<Clouds>) => p.show === false,
+            },
+            direction: {
+                type: ControlType.Number,
+                title: "Direction",
+                unit: "°",
+                defaultValue: 0,
+                min: -180,
+                max: 180,
+                step: 1,
+                description: "Where they flow to: 0 is right, 90 down, 180 left, -90 up.",
+                hidden: (p: Partial<Clouds>) => p.show === false,
+            },
+            speed: {
+                type: ControlType.Number,
+                title: "Speed",
+                defaultValue: 5,
+                min: 0,
+                max: 10,
+                step: 0.1,
+                description: "How fast they flow. 5 crosses the frame in about 75 s, 10 in about 19 s, 0 holds them.",
+                hidden: (p: Partial<Clouds>) => p.show === false,
+            },
+            billow: {
+                type: ControlType.Number,
+                title: "Billow",
+                defaultValue: 5,
+                min: 0,
+                max: 10,
+                step: 0.1,
+                description: "How much they change shape as they go, each swelling and thinning on its own clock. 0 keeps them rigid.",
+                hidden: (p: Partial<Clouds>) => p.show === false,
+            },
+        },
+    },
+    // ── Element
+    digitSize: {
+        type: ControlType.Number,
+        title: "Digit Size",
+        unit: "%",
+        defaultValue: DEFAULTS.digitSize,
+        min: 40,
+        max: 180,
+        step: 1,
+        description: "Height of the digits; 100 is the reference's.",
+    },
+    // ── Placement
+    placement: {
+        type: ControlType.Object,
+        title: "Placement",
+        controls: {
+            x: {
+                type: ControlType.Number,
+                title: "X Offset",
+                unit: "%",
+                defaultValue: 0,
+                min: -50,
+                max: 50,
+                step: 0.5,
+                description: "Moves the tank across the frame. Positive is right.",
+            },
+            y: {
+                type: ControlType.Number,
+                title: "Y Offset",
+                unit: "%",
+                defaultValue: 0,
+                min: -50,
+                max: 50,
+                step: 0.5,
+                description: "Moves the tank down the frame. Positive is down.",
+            },
+            angle: {
+                type: ControlType.Number,
+                title: "Angle",
+                unit: "°",
+                defaultValue: 0,
+                min: -180,
+                max: 180,
+                step: 1,
+                description: "Turns the tank about its centre, water and all. Positive is clockwise.",
+            },
+            tilt: {
+                type: ControlType.Number,
+                title: "Tilt",
+                unit: "°",
+                defaultValue: 0,
+                min: -80,
+                max: 80,
+                step: 1,
+                description: "Leans the tank about the frame's horizontal axis. Positive tips its top away.",
+            },
+        },
+    },
+    // ── Entrance
+    entrance: {
+        type: ControlType.Object,
+        title: "Entrance",
+        controls: {
+            animate: {
+                type: ControlType.Boolean,
+                title: "Animate",
+                defaultValue: true,
+                enabledTitle: "On",
+                disabledTitle: "Off",
+                description: "On: the water fills in and the digits drop. Off: it opens settled.",
+            },
+            delay: {
+                type: ControlType.Number,
+                title: "Delay",
+                unit: "s",
+                defaultValue: 0,
+                min: 0,
+                max: 5,
+                step: 0.05,
+                hidden: (p: Partial<Entrance>) => p.animate === false,
+            },
+            stagger: {
+                type: ControlType.Number,
+                title: "Stagger",
+                unit: "s",
+                defaultValue: 0.1,
+                min: 0,
+                max: 1,
+                step: 0.01,
+                description: "Time between one digit dropping and the next.",
+                hidden: (p: Partial<Entrance>) => p.animate === false,
+            },
+        },
+    },
+    // ── Response
+    interaction: {
+        type: ControlType.Object,
+        title: "Interaction",
+        controls: {
+            shake: {
+                type: ControlType.Number,
+                title: "Shake",
+                defaultValue: 5,
+                min: 0,
+                max: 10,
+                step: 0.1,
+                description: "How hard moving the browser window (or a phone) sloshes the water. 5 is as if the window were the tank.",
+            },
+            stir: {
+                type: ControlType.Boolean,
+                title: "Stir",
+                defaultValue: true,
+                enabledTitle: "On",
+                disabledTitle: "Off",
+                description: "Dragging through the water pushes it.",
+            },
+            grab: {
+                type: ControlType.Boolean,
+                title: "Grab",
+                defaultValue: true,
+                enabledTitle: "On",
+                disabledTitle: "Off",
+                description: "A digit can be picked up, carried and tossed.",
+            },
+            scroll: {
+                type: ControlType.Boolean,
+                title: "Scroll",
+                defaultValue: false,
+                enabledTitle: "On",
+                disabledTitle: "Off",
+                description: "Scrolling the page moves the tank too, and sloshes it.",
+            },
+        },
+    },
+    // ── Travel
+    speed: {
+        type: ControlType.Number,
+        title: "Speed",
+        defaultValue: DEFAULTS.speed,
+        min: 0,
+        max: 10,
+        step: 0.1,
+        description: "How fast the water, the digits, the life and the clouds move. 5 is real time; 0 holds everything still.",
+    },
+    // ── Advanced
+    advanced: {
+        type: ControlType.Object,
+        title: "Advanced",
+        controls: {
+            cells: {
+                type: ControlType.Number,
+                title: "Grid Cells",
+                defaultValue: 48,
+                min: 24,
+                max: 96,
+                step: 1,
+                description: "Fluid cells across the composition's height. More is finer water and more work; the particle count is capped either way.",
+            },
+            surface: {
+                type: ControlType.Number,
+                title: "Surface",
+                defaultValue: 0.32,
+                min: 0.1,
+                max: 0.9,
+                step: 0.01,
+                description: "Where the water's edge is cut from the particles' density. Lower is rounder, higher is rougher.",
+            },
+            rimWidth: {
+                type: ControlType.Number,
+                title: "Rim Width",
+                unit: "px",
+                defaultValue: 2.2,
+                min: 0,
+                max: 6,
+                step: 0.1,
+                description: "The pale line on every water edge.",
+            },
+            beam: {
+                type: ControlType.Number,
+                title: "Sun Rays",
+                unit: "%",
+                defaultValue: 100,
+                min: 0,
+                max: 300,
+                step: 1,
+                description: "Strength of the sunlight's rays through the water.",
+            },
+            beamAngle: {
+                type: ControlType.Number,
+                title: "Light Angle",
+                unit: "°",
+                defaultValue: 36,
+                min: -80,
+                max: 80,
+                step: 1,
+                description: "The rays' lean from vertical. Positive comes in from the upper right.",
+            },
+            swell: {
+                type: ControlType.Number,
+                title: "Swell",
+                unit: "%",
+                defaultValue: 100,
+                min: 0,
+                max: 300,
+                step: 1,
+                description: "The slow undulation that keeps still water alive, the digits riding it. 0 lets still water stop, and draw nothing when there is no life either.",
+            },
+            gravity: {
+                type: ControlType.Number,
+                title: "Gravity",
+                unit: "m/s²",
+                defaultValue: 9.81,
+                min: 1,
+                max: 30,
+                step: 0.01,
+                description: "With the composition 3 m tall. Lower is slower, floatier water.",
+            },
+            flipRatio: {
+                type: ControlType.Number,
+                title: "FLIP Ratio",
+                defaultValue: 0.9,
+                min: 0,
+                max: 1,
+                step: 0.01,
+                description: "1 keeps every splash lively; lower settles the water sooner.",
+            },
+            digitDensity: {
+                type: ControlType.Number,
+                title: "Digit Density",
+                defaultValue: 0.55,
+                min: 0.1,
+                max: 0.95,
+                step: 0.01,
+                description: "Against water's. It is the share of a still digit under the surface.",
+            },
+            righting: {
+                type: ControlType.Number,
+                title: "Righting",
+                unit: "1/s²",
+                defaultValue: 24,
+                min: 0,
+                max: 40,
+                step: 0.5,
+                description: "How firmly a floating digit turns back upright.",
+            },
+        },
+    },
+})

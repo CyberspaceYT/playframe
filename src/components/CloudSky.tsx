@@ -3,7 +3,6 @@
 
 "use client"
 
-import { addPropertyControls, ControlType } from "framer"
 import { useEffect, useRef, useState, type CSSProperties } from "react"
 
 /*

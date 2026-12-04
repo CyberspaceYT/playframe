@@ -3,12 +3,8 @@
 
 "use client"
 
-"use client"
-
 const addPropertyControls = (..._args: unknown[]) => {}
 const ControlType = new Proxy({}, { get: () => "" }) as Record<string, string>
-
-import { useEffect, useRef, useState, type CSSProperties } from "react"
 
 import { useEffect, useRef, useState, type CSSProperties } from "react"
 
